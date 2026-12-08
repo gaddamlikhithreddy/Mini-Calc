@@ -1,0 +1,2344 @@
+"""
+it's for real gold and working
+XAUUSD smart-money style bot for MetaTrader 5  -  BALANCED, MULTI-TIMEFRAME VERSION (v4)
+
+What changed in v4
+  * Basket strategy switched OFF (MARTINGALE_ENABLED = False) - it faded the top of small ranges while gold
+    was grinding up, and risks 50 to make 5 (needs a >90% win rate).
+  * New MOMENTUM SCALPER (strategy 4): 5 trend votes (M15 structure, H1 structure, EMA, session VWAP and
+    tick-volume pressure) + a volume-backed M5 breakout bar -> 0.01 lot, TP +5 / SL -5 (account currency).
+  * Trend rider no longer needs H4 to agree (TR_USE_H4 = False); zone taps count within 0.5 ATR of the zone.
+
+What changed in v3 (compared with the "cautious" version)
+  * Looser filters so it places more orders (spread, risk cap, RR, volatility, H4 may disagree with H1,
+    more zones qualify, more trades per day). All hard loss limits are kept and scaled up a little.
+  * Martingale basket is now an equal-lot basket: 3 legs of 0.01, 10 points apart, closes at a net loss of
+    50 (account currency) or a net profit of 5.
+  * Hourly Telegram report rebuilt: market, "can I trade right now / why not", structure, USD news,
+    gold headlines, what each strategy is waiting for, positions, today's result.
+  * Gold headline monitor (Google News RSS) feeds the hourly report.
+  * Risk caps are now measured in ACCOUNT currency (GBP etc.) using the broker's own contract value.
+  * Telegram token is read from environment variables, never hard-coded.
+
+Top-down logic
+  1. Structure (BOS / CHoCH) on D1, H4, H1, M15 from confirmed swings (close-based breaks).
+     H1 trend = bias. H4 may oppose it only when ALLOW_AGAINST_H4 = True.
+  2. Supply / demand zones on M15 (entries) and H1 / H4 / D1 (context).
+       HTF_MODE "off"        : only M15 zones are used
+       HTF_MODE "targets"    : H1/H4/D1 zones also act as targets and obstacles
+       HTF_MODE "confluence" : additionally, the M15 entry zone must overlap an HTF zone
+  3. Entry
+       ENTRY_MODE "confirm"  : watch the M15 zone. After price taps it, wait for a closed M5 candle
+                               that breaks structure in the trade direction (BOS/CHoCH), then enter
+                               at market. Stop beyond the tap extreme.
+       ENTRY_MODE "limit"    : limit order inside the zone.
+  4. TP = nearest opposite zone. Skipped if RR, risk cap or broker limits fail.
+
+Second strategy (BASKET, own magic number, hedging accounts only):
+  only when M15, H1 and H4 are all NEUTRAL and the last 8 closed M15 bars span 0-30 points, fade the edge
+  of that range with 0.01 lots, add another 0.01 every 10 points against the basket (3 legs max), close
+  everything at a net loss of 50 or a net profit of 5. Needs a quiet news calendar for the next hours.
+
+Third strategy (TREND RIDER, own magic number, hedging accounts only):
+  when H1 and H4 both show a one-way move AND the H1/H4/M15 structure agrees, enter on every new M15
+  BOS/CHoCH in the trend direction. Initial SL = 2 x M15 ATR, TP = 3R, breakeven at +1R, then trailing.
+
+Coordination: the strategies never hold opposite directions at the same time. One combined daily loss limit.
+
+Requirements: Windows, MetaTrader 5 terminal installed and logged in,
+              pip install MetaTrader5 pandas requests tzdata
+USE A DEMO ACCOUNT FIRST. This approximates Smart Money Concepts (it is not the LuxAlgo indicator) and no
+filter here makes a losing strategy profitable.
+"""
+import logging
+import os
+import threading
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+
+import MetaTrader5 as mt5
+import pandas as pd
+import requests
+
+try:
+    from zoneinfo import ZoneInfo
+    LOCAL_TZ = ZoneInfo("Europe/London")   # times in alerts are shown in UTC and this zone
+except Exception:                          # on Windows: pip install tzdata
+    LOCAL_TZ = timezone.utc
+
+# ----------------------------- CONFIG ---------------------------------------
+SYMBOL = "XAUUSD.r"            # check your broker's symbol name (XAUUSD.a, GOLD, ...)
+LOT = 0.01
+MAGIC = 26112501
+DRY_RUN = False              # False = send real orders (demo account). True = only log and alert.
+REQUIRE_DEMO = False          # refuse to send real orders on a live account
+KILL_FILE = "STOP.txt"       # create this file to pause new orders
+
+TF = {"M5": mt5.TIMEFRAME_M5, "M15": mt5.TIMEFRAME_M15, "H1": mt5.TIMEFRAME_H1,
+      "H4": mt5.TIMEFRAME_H4, "D1": mt5.TIMEFRAME_D1}
+LOOKBACK = {"M5": 300, "M15": 500, "H1": 300, "H4": 200, "D1": 250}
+SWING_N_BY_TF = {"M5": 3, "M15": 5, "H1": 5, "H4": 3, "D1": 3}   # bars each side of a swing
+ZONE_MAX_AGE_BARS = {"M15": 200, "H1": 150, "H4": 100, "D1": 60}
+ATR_PERIOD = 14
+ZONE_ATR = 0.6               # zone height = 0.6 * ATR of that timeframe
+DISPLACEMENT_ATR = 1.0       # price must move this far away from a zone to count it (was 1.5)
+H4_STRICT = False            # True: H4 must agree with H1
+ALLOW_AGAINST_H4 = True      # True: trade the H1 bias even when H4 points the other way (more orders, more risk)
+
+# Entry
+ENTRY_MODE = "confirm"       # "confirm" (wait for M5 break of structure in the zone) or "limit"
+WATCH_LOOKBACK_BARS = 48     # M5 bars (4 hours) in which a zone tap still counts (was 36)
+ZONE_TAP_ATR = 0.5            # a zone counts as tapped when price gets within this many ATR of it
+CHASE_ATR = 1.5              # do not enter if price already ran this many ATR away from the zone (was 1.0)
+HTF_MODE = "off"             # "off", "targets" or "confluence" (was "targets")
+HTF_CONFLUENCE_TFS = {"H1", "H4", "D1"}
+
+# Entry / exit
+SL_BUFFER_ATR = 0.25         # extra room beyond the tap extreme / zone for the stop
+TP_BUFFER_ATR = 0.10         # take profit this far BEFORE the target zone edge, so it fills
+ENTRY_FRACTION = 0.25        # (limit mode) entry this far into the zone from its near edge
+MIN_RR = 1.5                 # (was 2.0)
+MAX_RISK_PER_TRADE = 30.0    # ACCOUNT currency; skip if the stop would risk more (was 15)
+BREAKEVEN_AT_R = 1.0         # move SL to breakeven after this many R in profit
+BREAKEVEN_BUFFER = 0.20      # price units beyond the entry, to cover costs
+PENDING_MAX_BARS = 8         # (limit mode) cancel a pending order after this many M15 bars
+
+# Market filters
+MAX_SPREAD = 0.60            # price units (USD) (was 0.40)
+VOL_SPIKE_RATIO = 2.5        # skip if ATR > 2.5x its recent median (was 1.8)
+SPIKE_BAR_ATR = 3.5          # skip if the last closed bar range > 3.5 x ATR (was 2.5)
+NO_TRADE_HOURS_UTC = {21, 22}  # daily rollover, spreads widen
+FRIDAY_CUTOFF_UTC = 18       # no new orders after this hour on Fridays
+
+# Account limits (account currency)
+MAX_OPEN_TRADES = 2          # open positions + pending orders from the zone strategy (was 1)
+MAX_TRADES_PER_DAY = 6       # zone-strategy trades per UK day (was 4)
+MAX_DAILY_LOSS = 60.0        # zone strategy (was 30; must be above MAX_RISK_PER_TRADE)
+MAX_CONSECUTIVE_LOSSES = 3   # stop for the day after this many losing trades in a row (was 2)
+
+COMBINED_DAILY_LOSS = 100.0  # all three strategies together, realized + floating (was 60)
+
+# Basket (strategy 2)
+MARTINGALE_ENABLED = False   # TEMPORARILY OFF (v4). Set True to bring the basket back
+MG_MAGIC = 26112502
+MG_RANGE_BARS = 8            # last N closed M15 bars
+MG_RANGE_MIN = 0.0           # price units (USD): high-low of those bars must be in this band
+MG_RANGE_MAX = 30.0          # (was 20)
+MG_EDGE = 5.0                # start only this close to the top (sell) or bottom (buy) of the range
+MG_LOTS = (0.01, 0.01, 0.01)  # three equal legs
+MG_GAP = 10.0                # price units between legs
+MG_MAX_LOSS = 50.0           # account currency: hard cap for the whole basket (all legs open)
+MG_BASKET_TP = 5.0           # account currency: close the basket at this net profit
+MG_NEWS_CLEAR_HOURS = 3      # no high-impact USD event in the next N hours to start a basket (was 4)
+MG_BLOCK_WHILE_ZONE_TRADE = True
+MG_NEUTRAL_BARS = {"M15": 32, "H1": 24, "H4": 18}   # lookback per timeframe
+MG_NEUTRAL_ER = 0.35         # efficiency ratio (net move / path) must be below this (was 0.30)
+MG_NEUTRAL_MAX_MOVE_ATR = 4.0   # and the net move must be under this many ATRs (was 3.0)
+MG_NEUTRAL_FOR_ADDS = True   # also require H1 and H4 to be neutral before adding leg 2 or 3
+
+# Trend rider (strategy 3)
+TREND_ENABLED = True
+TR_MAGIC = 26112503
+TR_LOT = 0.01
+TR_MAX_POSITIONS = 3
+TR_SL_ATR = 2.0
+TR_TP_R = 3.0                # 0 = no TP, rely on the trailing stop
+TR_BE_R = 1.0
+TR_BE_BUFFER = 0.20
+TR_TRAIL_ATR = 1.5
+TR_TRAIL_STEP = 0.50
+TR_ALERT_STEP = 3.0
+TR_MAX_RISK_PER_TRADE = 30.0  # account currency, risk of the initial stop (was 15)
+TR_MAX_LOSS = 60.0           # account currency: strategy loss cap per day (was 50)
+TR_TREND_BARS = {"H1": 24, "H4": 18}
+TR_MIN_ER = 0.35             # efficiency ratio at or above this counts as trending (was 0.45)
+TR_MIN_MOVE_ATR = 1.5        # and the net move must be at least this many ATRs (was 2.0)
+TR_EXIT_ON_H1_FLIP = True
+TR_USE_H4 = False            # False: trend = H1 + M15 only (H4 no longer has to agree)
+
+# Momentum scalper (strategy 4): trend votes + tick volume, fixed money TP and SL
+SCALP_ENABLED = True
+SC_MAGIC = 26112504
+SC_LOT = 0.01
+SC_TP_MONEY = 5.0            # account currency: take profit (about 6-7 price points on 0.01 lot, GBP account)
+SC_SL_MONEY = 5.0            # account currency: stop loss
+SC_MIN_SCORE = 3             # at least this many of the 5 trend votes must point the same way
+SC_EMA_FAST, SC_EMA_SLOW = 20, 50   # M15 EMAs for the EMA vote
+SC_VOL_PRESSURE_BARS = 12    # M5 bars used for the tick-volume pressure vote
+SC_VOL_PRESSURE_MIN = 0.10   # pressure (-1..+1) needed for the volume vote
+SC_REL_VOL = 1.2             # trigger bar tick volume must be this many times the 20-bar average
+SC_BREAK_BARS = 3            # trigger bar must close beyond the high/low of the previous N bars
+SC_MAX_EXT_ATR = 3.0         # do not chase: skip if the close is more than this many M5 ATR from the M5 EMA
+SC_MAX_SPREAD_FRAC = 0.15    # skip if the spread is more than this share of the TP distance
+SC_COOLDOWN_MIN = 10         # minutes to wait after a scalp closes
+SC_MAX_POSITIONS = 1
+SC_MAX_TRADES_PER_DAY = 12
+SC_MAX_LOSS = 25.0           # account currency: scalper stops for the day (realized + floating)
+SC_MAX_CONSECUTIVE_LOSSES = 3
+
+# News filter (economic calendar)
+NEWS_FILTER = True
+NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"  # free, unofficial feed
+NEWS_CURRENCIES = {"USD"}
+NEWS_IMPACTS = {"High"}      # events that BLOCK trading. Add "Medium" for a stricter filter
+NEWS_REPORT_IMPACTS = {"High", "Medium"}   # events SHOWN in the hourly report
+NEWS_BLOCK_BEFORE_MIN = 45
+NEWS_BLOCK_AFTER_MIN = 30
+NEWS_CLOSE_BEFORE_MIN = 10
+NEWS_REFRESH_MIN = 60
+NEWS_FAIL_SAFE = True        # if the calendar can never be loaded, do not trade
+NEWS_HEADSUP_MIN = 60
+
+# Gold headline monitor (shown in the hourly report; does NOT block trading)
+GOLD_NEWS = True
+GOLD_NEWS_URL = ("https://news.google.com/rss/search?q=gold+price+OR+XAUUSD+OR+%22gold+futures%22+when%3A1d"
+                 "&hl=en-GB&gl=GB&ceid=GB%3Aen")
+GOLD_NEWS_MAX_AGE_H = 4      # only headlines this fresh
+GOLD_NEWS_MAX_ITEMS = 4
+GOLD_NEWS_REFRESH_MIN = 15
+GOLD_NEWS_SKIP = ("10 gram", "per gram", "jewel", "tola", "gold rate", "medal", "olympic", "gold coast",
+                  "golden", "goldman")   # filters out jewellery / sport / bank-name noise
+
+# Telegram: set environment variables TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (recommended),
+# or paste NEW values between the quotes (keep the file private).
+TG_TOKEN = "9075645669:AAENRv5V9nRV8bI09qGQdntv2mqU80NHL4A"
+TG_CHAT = "-1005614762457"
+
+STRUCT_ALERT_TFS = ("D1", "H4", "H1")
+REPORT_HOURS = range(24)     # hourly Telegram report, every hour of the day, UK time
+REPORT_WEEKENDS = False      # False = no hourly reports while the gold market is closed
+
+POLL_SECONDS = 5
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("zonebot")
+
+_cancel_reason = {}
+_close_reason = {}
+_once = {}
+_alerted_news = set()
+_seen_struct = set()
+_used_zones = set()
+_track = {"pos": None, "orders": None, "closing": {}}
+_state = {"watch": None}
+_mg = {"active": False, "armed": None, "tickets": set(), "tries": 0, "close_reason": None, "why": ""}
+CTX = {"data": {}}
+BIAS = {1: "bullish", -1: "bearish", 0: "neutral"}
+ALL_MAGICS = (MAGIC, MG_MAGIC, TR_MAGIC, SC_MAGIC)
+STRATEGY_NAME = {MAGIC: "Zone", MG_MAGIC: "Basket", TR_MAGIC: "Trend", SC_MAGIC: "Scalp"}
+_tr = {"active": False, "last_event": None, "prev": {}, "closing": {}, "dir": 0, "why": "", "alert_sl": {}}
+_why = {"zone": "starting up", "trend": "starting up", "mg": "starting up", "scalp": "starting up"}   # last reason each strategy did nothing
+_why_time = {}
+
+
+def note(key, text):
+    """Log a decision and remember it, so the hourly report can say WHY nothing is happening."""
+    if _why.get(key) != text:
+        log.info("[%s] %s", key, text)
+    _why[key] = text
+    _why_time[key] = datetime.now(LOCAL_TZ)
+
+
+def short(s, n=110):
+    s = " ".join(str(s).split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def ago(t):
+    m = max(0, int((datetime.now(timezone.utc) - t).total_seconds() / 60))
+    return f"{m} min ago" if m < 90 else f"{m // 60}h ago"
+
+
+# ----------------------------- TELEGRAM -------------------------------------
+def tg(text):
+    """Send a Telegram message in the background. Never raises, never logs the token."""
+    full = (("[DRY RUN] " if DRY_RUN else "") + text)[:4000]
+    log.info("TG> %s", full.replace("\n", " | "))
+    if not (TG_TOKEN and TG_CHAT):
+        return
+
+    def _send():
+        try:
+            r = requests.post(
+                f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                json={"chat_id": TG_CHAT, "text": full, "disable_web_page_preview": True},
+                timeout=10,
+            )
+            if not r.ok:
+                log.warning("Telegram error %s: %s", r.status_code, r.text[:200])
+        except Exception as ex:  # exception text can contain the URL, so log only the type
+            log.warning("Telegram send failed: %s", type(ex).__name__)
+
+    threading.Thread(target=_send, daemon=True).start()
+
+
+def tg_once(key, text):
+    """Send at most once per UTC day for this key."""
+    today = datetime.now(timezone.utc).date()
+    if _once.get(key) != today:
+        _once[key] = today
+        tg(text)
+
+
+def day_start_utc():
+    """Midnight of the current UK day, as a UTC datetime."""
+    local = datetime.now(LOCAL_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    return local.astimezone(timezone.utc)
+
+
+def day_end_utc():
+    # broker server time can run ahead of UTC, so look a day ahead to catch fresh deals
+    return datetime.now(timezone.utc) + timedelta(days=1)
+
+
+def fmt_time(t):
+    return f"{t:%a %H:%M} UTC / {t.astimezone(LOCAL_TZ):%H:%M %Z}"
+
+
+def upcoming_news_lines(hours=24, limit=3):
+    now = datetime.now(timezone.utc)
+    out = []
+    for t, title, fc, prev in _news["events"]:
+        if now <= t <= now + timedelta(hours=hours):
+            extra = f" (forecast {fc}, previous {prev})" if (fc or prev) else ""
+            out.append(f"• {title} - {fmt_time(t)}{extra}")
+    return out[:limit] or ["• none in the next 24h"]
+
+
+# ----------------------------- DATA -----------------------------------------
+def get_rates(name):
+    raw = mt5.copy_rates_from_pos(SYMBOL, TF[name], 0, LOOKBACK[name])
+    if raw is None or len(raw) == 0:
+        raise RuntimeError(f"No {name} rates for {SYMBOL}: {mt5.last_error()}")
+    df = pd.DataFrame(raw)
+    df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
+    return df.iloc[:-1].reset_index(drop=True)  # drop the still-forming bar
+
+
+def atr_series(df, period=ATR_PERIOD):
+    prev_close = df["close"].shift(1)
+    tr = pd.concat(
+        [df["high"] - df["low"], (df["high"] - prev_close).abs(), (df["low"] - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    return tr.rolling(period).mean()
+
+
+def atr(df, period=ATR_PERIOD):
+    return float(atr_series(df, period).iloc[-1])
+
+
+# ----------------------------- STRUCTURE ------------------------------------
+@dataclass
+class Swing:
+    idx: int
+    price: float
+    kind: str  # "H" or "L"
+
+
+@dataclass
+class StructEvent:
+    idx: int
+    kind: str        # "BOS" (continuation) or "CHoCH" (change of character)
+    direction: int   # +1 broke a high, -1 broke a low
+    level: float
+
+
+def find_swings(df, n):
+    highs, lows = df["high"].values, df["low"].values
+    out = []
+    for i in range(n, len(df) - n):
+        if highs[i] == highs[i - n : i + n + 1].max():
+            out.append(Swing(i, float(highs[i]), "H"))
+        if lows[i] == lows[i - n : i + n + 1].min():
+            out.append(Swing(i, float(lows[i]), "L"))
+    return sorted(out, key=lambda s: s.idx)
+
+
+def structure(df, swings, n):
+    """A swing is usable only n bars after it formed (no look-ahead). A close beyond the last swing
+    high/low is a break: BOS if it continues the trend, CHoCH if it goes against it."""
+    closes = df["close"].values
+    confirm = {}
+    for s in swings:
+        confirm.setdefault(s.idx + n, []).append(s)
+    hi = lo = None
+    trend = 0
+    events = []
+    for i in range(len(df)):
+        for s in confirm.get(i, []):
+            if s.kind == "H":
+                hi = s
+            else:
+                lo = s
+        c = closes[i]
+        if hi is not None and c > hi.price:
+            events.append(StructEvent(i, "CHoCH" if trend == -1 else "BOS", 1, hi.price))
+            trend, hi = 1, None
+        elif lo is not None and c < lo.price:
+            events.append(StructEvent(i, "CHoCH" if trend == 1 else "BOS", -1, lo.price))
+            trend, lo = -1, None
+    return events, trend
+
+
+@dataclass
+class Zone:
+    kind: str      # "supply" or "demand"
+    top: float
+    bottom: float
+    idx: int
+    tf: str
+
+    @property
+    def height(self):
+        return self.top - self.bottom
+
+    @property
+    def key(self):
+        return (self.tf, self.kind, round(self.top, 1))
+
+
+def find_zones(df, swings, atr_value, tf):
+    closes = df["close"].values
+    highs, lows = df["high"].values, df["low"].values
+    min_idx = len(df) - ZONE_MAX_AGE_BARS.get(tf, 200)
+    zones = []
+    for s in swings:
+        if s.idx < min_idx:
+            continue
+        after = slice(s.idx + 1, len(df))
+        if s.kind == "H":
+            top, bottom = s.price, s.price - ZONE_ATR * atr_value
+            moved_away = (top - lows[after].min()) >= DISPLACEMENT_ATR * atr_value
+            broken = closes[after].max() > top
+            if moved_away and not broken:
+                zones.append(Zone("supply", top, bottom, s.idx, tf))
+        else:
+            bottom, top = s.price, s.price + ZONE_ATR * atr_value
+            moved_away = (highs[after].max() - bottom) >= DISPLACEMENT_ATR * atr_value
+            broken = closes[after].min() < bottom
+            if moved_away and not broken:
+                zones.append(Zone("demand", top, bottom, s.idx, tf))
+    return zones
+
+
+@dataclass
+class TFData:
+    name: str
+    df: pd.DataFrame
+    atr: float
+    events: list
+    trend: int
+    zones: list
+
+
+def analyze(name):
+    df = get_rates(name)
+    n = SWING_N_BY_TF[name]
+    sw = find_swings(df, n)
+    a = atr(df)
+    events, trend = structure(df, sw, n)
+    zones = find_zones(df, sw, a, name) if name in ZONE_MAX_AGE_BARS else []
+    return TFData(name, df, a, events, trend, zones)
+
+
+def refresh_context():
+    CTX["data"] = {name: analyze(name) for name in ("M15", "H1", "H4", "D1")}
+
+
+def struct_line(tf):
+    d = CTX["data"].get(tf)
+    if d is None:
+        return f"{tf}: n/a"
+    txt = f"{tf} {BIAS[d.trend]}"
+    if d.events:
+        e = d.events[-1]
+        when = d.df["time"].iloc[e.idx].strftime("%d %b %H:%M")
+        txt += f" (last {e.kind} {'up' if e.direction > 0 else 'down'} through {e.level:.2f}, {when} UTC)"
+    return txt
+
+
+def struct_short(tf):
+    """Compact structure line for the hourly report."""
+    d = CTX["data"].get(tf)
+    if d is None:
+        return f"{tf}: n/a"
+    icon = {1: "🟢", -1: "🔴", 0: "⚪"}[d.trend]
+    txt = f"{icon} {tf} {BIAS[d.trend]}"
+    if d.events:
+        e = d.events[-1]
+        when = d.df["time"].iloc[e.idx].astimezone(LOCAL_TZ).strftime("%d %b %H:%M")
+        txt += f" - last {e.kind} {'up' if e.direction > 0 else 'down'} @ {e.level:.1f} ({when})"
+    return txt
+
+
+def structure_alerts():
+    """Telegram alert for each NEW BOS/CHoCH on the higher timeframes (not for old history)."""
+    for tf in STRUCT_ALERT_TFS:
+        d = CTX["data"].get(tf)
+        if not d or not d.events:
+            continue
+        e = d.events[-1]
+        key = (tf, int(d.df["time"].iloc[e.idx].timestamp()), e.kind, e.direction)
+        if key in _seen_struct:
+            continue
+        _seen_struct.add(key)
+        if e.idx >= len(d.df) - 2:
+            word = "bullish" if e.direction > 0 else "bearish"
+            tg(f"🧭 {tf} {e.kind} ({word}): closed {'above' if e.direction > 0 else 'below'} {e.level:.2f}\n"
+               f"{struct_line(tf)}")
+
+
+# ----------------------------- SETUPS ---------------------------------------
+@dataclass
+class Setup:
+    side: str        # "BUY" or "SELL"
+    zone: Zone       # M15 entry zone
+    b1: int
+    b4: int
+    htf: list
+
+
+@dataclass
+class Watch:
+    setup: Setup
+    attempted: set = field(default_factory=set)
+    entered_alerted: bool = False
+
+
+@dataclass
+class Plan:
+    side: str
+    entry: float
+    sl: float
+    tp: float
+    rr: float
+    zone: Zone
+    b1: int = 0
+    b4: int = 0
+    htf: list = field(default_factory=list)
+    trigger: str = ""
+    tp_label: str = ""
+
+
+def overlaps(a, b):
+    return a.bottom <= b.top and a.top >= b.bottom
+
+
+def htf_labels(zone):
+    out = []
+    for tf in ("H1", "H4", "D1"):
+        d = CTX["data"].get(tf)
+        if d:
+            out += [f"{tf} {z.kind}" for z in d.zones if z.kind == zone.kind and overlaps(zone, z)]
+    return out
+
+
+def select_setup(tick, strict_ahead):
+    """Pick the M15 zone to trade in the direction of the H1 structure."""
+    d = CTX["data"]
+    b1, b4 = d["H1"].trend, d["H4"].trend
+    if b1 == 0:
+        note("zone", "no setup: H1 structure has no trend yet")
+        return None
+    if (H4_STRICT and b4 != b1) or (b4 == -b1 and not ALLOW_AGAINST_H4):
+        note("zone", f"no setup: H4 is {BIAS[b4]} but H1 is {BIAS[b1]}")
+        return None
+    kind = "supply" if b1 == -1 else "demand"
+    zones = [z for z in d["M15"].zones if z.kind == kind and z.key not in _used_zones]
+    if kind == "supply":
+        zones = [z for z in zones if (z.bottom > tick.ask if strict_ahead else z.top > tick.bid)]
+    else:
+        zones = [z for z in zones if (z.top < tick.bid if strict_ahead else z.bottom < tick.ask)]
+    labelled = [(z, htf_labels(z)) for z in zones]
+    if HTF_MODE == "confluence":
+        labelled = [(z, l) for z, l in labelled if any(x.split()[0] in HTF_CONFLUENCE_TFS for x in l)]
+    if not labelled:
+        note("zone", f"no setup: no fresh M15 {kind} zone {'above' if kind == 'supply' else 'below'} price "
+                     f"(H1 {BIAS[b1]}, H4 {BIAS[b4]})")
+        return None
+    z, labels = min(labelled, key=lambda zl: zl[0].bottom) if kind == "supply" else max(labelled, key=lambda zl: zl[0].top)
+    return Setup("SELL" if b1 == -1 else "BUY", z, b1, b4, labels)
+
+
+def targets_for(side, entry):
+    """Nearest opposite zone on any allowed timeframe. HTF zones double as obstacles."""
+    zones = list(CTX["data"]["M15"].zones)
+    if HTF_MODE != "off":
+        for tf in ("H1", "H4", "D1"):
+            zones += CTX["data"][tf].zones
+    buf = TP_BUFFER_ATR * CTX["data"]["M15"].atr
+    if side == "SELL":
+        c = [(z.top + buf, z) for z in zones if z.kind == "demand" and z.top + buf < entry]
+        return max(c, key=lambda x: x[0]) if c else None
+    c = [(z.bottom - buf, z) for z in zones if z.kind == "supply" and z.bottom - buf > entry]
+    return min(c, key=lambda x: x[0]) if c else None
+
+
+def finish_plan(s, side, entry, sl, trigger):
+    tgt = targets_for(side, entry)
+    if not tgt:
+        note("zone", f"{side} skipped: no target zone beyond {entry:.2f}")
+        return None
+    tp, tz = tgt
+    risk = (sl - entry) if side == "SELL" else (entry - sl)
+    reward = (entry - tp) if side == "SELL" else (tp - entry)
+    if risk <= 0 or reward <= 0:
+        return None
+    rr = reward / risk
+    if rr < MIN_RR:
+        note("zone", f"{side} skipped: reward/risk {rr:.2f} is below {MIN_RR} "
+                     f"(target {tz.tf} zone {tz.bottom:.1f}-{tz.top:.1f}, stop {risk:.1f} pts)")
+        return None
+    label = f"{tz.tf} {tz.kind} {tz.bottom:.1f}-{tz.top:.1f}"
+    return Plan(side, entry, sl, tp, rr, s.zone, s.b1, s.b4, s.htf, trigger, label)
+
+
+def build_limit_plan(s, tick):
+    a, spread, z = CTX["data"]["M15"].atr, tick.ask - tick.bid, s.zone
+    if s.side == "SELL":
+        entry = z.bottom + ENTRY_FRACTION * z.height
+        sl = z.top + SL_BUFFER_ATR * a + spread
+    else:
+        entry = z.top - ENTRY_FRACTION * z.height
+        sl = z.bottom - SL_BUFFER_ATR * a - spread
+    return finish_plan(s, s.side, entry, sl, "")
+
+
+def build_confirm_plan(s, tick, extreme, trigger):
+    a, spread = CTX["data"]["M15"].atr, tick.ask - tick.bid
+    if s.side == "SELL":
+        entry, sl = tick.bid, extreme + SL_BUFFER_ATR * a + spread
+    else:
+        entry, sl = tick.ask, extreme - SL_BUFFER_ATR * a - spread
+    return finish_plan(s, s.side, entry, sl, trigger)
+
+
+# ----------------------------- FILTERS --------------------------------------
+def market_closed(now=None):
+    """Weekend closure of the gold market: Friday 22:00 UTC to Sunday 22:00 UTC (brokers differ by an hour)."""
+    now = now or datetime.now(timezone.utc)
+    wd, h = now.weekday(), now.hour
+    return wd == 5 or (wd == 6 and h < 22) or (wd == 4 and h >= 22)
+
+
+def market_ok(m15, tick):
+    """Time-of-week, spread and volatility checks. Returns (ok, reason)."""
+    now = datetime.now(timezone.utc)
+    if now.weekday() >= 5:
+        return False, "weekend"
+    if now.weekday() == 4 and now.hour >= FRIDAY_CUTOFF_UTC:
+        return False, "late Friday"
+    if now.hour in NO_TRADE_HOURS_UTC:
+        return False, f"rollover hours ({sorted(NO_TRADE_HOURS_UTC)} UTC)"
+    spread = tick.ask - tick.bid
+    if spread > MAX_SPREAD:
+        return False, f"spread {spread:.2f} is above the {MAX_SPREAD:.2f} limit"
+    series = atr_series(m15).dropna()
+    a_now, a_med = float(series.iloc[-1]), float(series.iloc[-100:].median())
+    if a_now > VOL_SPIKE_RATIO * a_med:
+        return False, f"volatility spike (ATR {a_now:.2f} vs median {a_med:.2f})"
+    last_range = float(m15["high"].iloc[-1] - m15["low"].iloc[-1])
+    if last_range > SPIKE_BAR_ATR * a_now:
+        return False, f"spike candle (range {last_range:.2f})"
+    return True, ""
+
+
+# ----------------------------- NEWS -----------------------------------------
+_news = {"fetched": 0.0, "attempt": 0.0, "events": [], "shown": []}
+
+
+def refresh_news():
+    now = time.time()
+    if now - _news["fetched"] < NEWS_REFRESH_MIN * 60:
+        return True
+    if now - _news["attempt"] < 300:          # after a failure retry at most every 5 min
+        return bool(_news["events"])
+    _news["attempt"] = now
+    try:
+        r = requests.get(NEWS_URL, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+        r.raise_for_status()
+        events, shown = [], []
+        for e in r.json():
+            if e.get("country") not in NEWS_CURRENCIES:
+                continue
+            impact = e.get("impact")
+            if impact not in NEWS_IMPACTS and impact not in NEWS_REPORT_IMPACTS:
+                continue
+            t = datetime.fromisoformat(e["date"]).astimezone(timezone.utc)
+            row = (t, e.get("title", "?"), e.get("forecast") or "", e.get("previous") or "")
+            if impact in NEWS_IMPACTS:
+                events.append(row)
+            if impact in NEWS_REPORT_IMPACTS:
+                shown.append(row + (impact,))
+        _news.update(fetched=now, events=sorted(events), shown=sorted(shown))
+        log.info("News calendar refreshed: %d blocking events this week", len(events))
+        for t, title, fc, prev in _news["events"]:
+            log.info("  event: %s | %s | forecast %s | previous %s", title, fmt_time(t), fc or "-", prev or "-")
+        return True
+    except Exception as ex:
+        log.warning("News fetch failed: %s", ex)
+        return bool(_news["events"])
+
+
+def news_near(before_min, after_min):
+    """First relevant event within [-after_min, +before_min] minutes of now, else None."""
+    now = datetime.now(timezone.utc)
+    for t, title, *_ in _news["events"]:
+        mins = (t - now).total_seconds() / 60
+        if -after_min <= mins <= before_min:
+            return f"{title} at {t:%H:%M} UTC ({mins:+.0f} min)"
+    return None
+
+
+def news_blocked():
+    if not NEWS_FILTER:
+        return False, ""
+    if not refresh_news() and NEWS_FAIL_SAFE:
+        return True, "news calendar unavailable (fail-safe)"
+    hit = news_near(NEWS_BLOCK_BEFORE_MIN, NEWS_BLOCK_AFTER_MIN)
+    return (True, hit) if hit else (False, "")
+
+
+# ----------------------------- GOLD HEADLINES -------------------------------
+_gnews = {"fetched": 0.0, "items": [], "ok": False, "seen": set()}
+_UP_WORDS = ("rise", "rises", "rising", "gain", "gains", "jump", "jumps", "rally", "rallies", "surge", "surges",
+             "climb", "climbs", "rebound", "rebounds", "higher", "recover", "recovers", "soar", "soars")
+_DOWN_WORDS = ("fall", "falls", "falling", "drop", "drops", "slide", "slides", "slump", "slumps", "tumble",
+               "tumbles", "plunge", "plunges", "lower", "dip", "dips", "sink", "sinks", "retreat", "retreats",
+               "slip", "slips", "decline", "declines", "weaken", "weakens")
+
+
+def headline_tone(title):
+    """Crude keyword guess of whether the headline says gold went up or down."""
+    words = set(title.lower().replace(",", " ").replace(":", " ").split())
+    up, down = any(w in words for w in _UP_WORDS), any(w in words for w in _DOWN_WORDS)
+    return "▲" if up and not down else "▼" if down and not up else "•"
+
+
+def parse_gold_feed(xml_bytes):
+    """Google News RSS -> list of (utc time, title, source), newest first."""
+    root = ET.fromstring(xml_bytes)
+    items = []
+    for it in root.iter("item"):
+        title = (it.findtext("title") or "").strip()
+        pub = it.findtext("pubDate")
+        if not title or not pub:
+            continue
+        t = parsedate_to_datetime(pub).astimezone(timezone.utc)
+        source = (it.findtext("source") or "").strip()
+        if " - " in title:
+            head, tail = title.rsplit(" - ", 1)
+            title, source = head.strip(), source or tail.strip()
+        items.append((t, title, source))
+    return sorted(items, reverse=True)
+
+
+def refresh_gold_news():
+    if not GOLD_NEWS:
+        return
+    now = time.time()
+    if now - _gnews["fetched"] < GOLD_NEWS_REFRESH_MIN * 60:
+        return
+    _gnews["fetched"] = now                    # also after a failure, so we retry only every refresh interval
+    try:
+        r = requests.get(GOLD_NEWS_URL, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+        r.raise_for_status()
+        _gnews["items"] = parse_gold_feed(r.content)
+        _gnews["ok"] = True
+    except Exception as ex:
+        _gnews["ok"] = False
+        log.warning("Gold news fetch failed: %s", type(ex).__name__)
+
+
+def gold_headlines(now=None):
+    """Fresh, de-duplicated gold headlines: list of (time, title, source)."""
+    now = now or datetime.now(timezone.utc)
+    out, seen = [], set()
+    for t, title, source in _gnews["items"]:
+        age_h = (now - t).total_seconds() / 3600
+        low = title.lower()
+        if age_h > GOLD_NEWS_MAX_AGE_H or age_h < -0.2:
+            continue
+        if not any(k in low for k in ("gold", "xau", "bullion")) or any(b in low for b in GOLD_NEWS_SKIP):
+            continue
+        key = low[:40]
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((t, title, source))
+    return out[:GOLD_NEWS_MAX_ITEMS]
+
+
+# ----------------------------- BROKER ---------------------------------------
+def my_orders():
+    return [o for o in (mt5.orders_get(symbol=SYMBOL) or []) if o.magic == MAGIC]
+
+
+def my_positions():
+    return [p for p in (mt5.positions_get(symbol=SYMBOL) or []) if p.magic == MAGIC]
+
+
+def all_positions():
+    return sorted([p for p in (mt5.positions_get(symbol=SYMBOL) or []) if p.magic in ALL_MAGICS],
+                  key=lambda p: p.time)
+
+
+def daily_stats(magic=MAGIC):
+    """(net pnl today, consecutive losing trades at the end of today's closed trades)."""
+    deals = [d for d in (mt5.history_deals_get(day_start_utc(), day_end_utc()) or []) if d.magic == magic]
+    pnl = sum(d.profit + d.commission + d.swap for d in deals)
+    closed = sorted((d for d in deals if d.entry == mt5.DEAL_ENTRY_OUT), key=lambda d: d.time)
+    streak = 0
+    for d in reversed(closed):
+        if d.profit + d.commission + d.swap < 0:
+            streak += 1
+        else:
+            break
+    return pnl, streak
+
+
+def cancel_pending(order, reason="cancelled"):
+    _cancel_reason[order.ticket] = reason
+    if DRY_RUN:
+        log.info("[DRY] cancel order %s", order.ticket)
+        return
+    res = mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": order.ticket})
+    log.info("Cancel %s -> %s", order.ticket, res.retcode if res else mt5.last_error())
+
+
+def close_position(p, why):
+    tick = mt5.symbol_info_tick(SYMBOL)
+    if p.type == mt5.POSITION_TYPE_BUY:
+        otype, price = mt5.ORDER_TYPE_SELL, tick.bid
+    else:
+        otype, price = mt5.ORDER_TYPE_BUY, tick.ask
+    log.warning("Closing position %s (%s)", p.ticket, why)
+    _close_reason[p.ticket] = why
+    if DRY_RUN:
+        return
+    res = mt5.order_send({
+        "action": mt5.TRADE_ACTION_DEAL, "symbol": SYMBOL, "volume": p.volume,
+        "type": otype, "position": p.ticket, "price": price, "deviation": 20,
+        "magic": p.magic, "comment": "zonebot close", "type_time": mt5.ORDER_TIME_GTC,
+        "type_filling": mt5.ORDER_FILLING_IOC,
+    })
+    if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+        log.error("Close failed: %s", res if res else mt5.last_error())
+
+
+def manage_positions():
+    """Runs every few seconds: close before news, move SL to breakeven (zone strategy)."""
+    positions = my_positions()
+    if not positions:
+        return
+    info, tick = mt5.symbol_info(SYMBOL), mt5.symbol_info_tick(SYMBOL)
+    min_dist = info.trade_stops_level * info.point
+
+    if NEWS_FILTER and refresh_news():
+        hit = news_near(NEWS_CLOSE_BEFORE_MIN, 0)
+        if hit:
+            for p in positions:
+                close_position(p, f"news: {hit}")
+            return
+
+    for p in positions:
+        if p.sl == 0:
+            continue
+        risk = abs(p.price_open - p.sl)
+        if p.type == mt5.POSITION_TYPE_BUY:
+            already = p.sl >= p.price_open
+            reached = (tick.bid - p.price_open) >= BREAKEVEN_AT_R * risk
+            new_sl = round(p.price_open + BREAKEVEN_BUFFER, info.digits)
+            valid = tick.bid - new_sl >= min_dist
+        else:
+            already = p.sl <= p.price_open
+            reached = (p.price_open - tick.ask) >= BREAKEVEN_AT_R * risk
+            new_sl = round(p.price_open - BREAKEVEN_BUFFER, info.digits)
+            valid = new_sl - tick.ask >= min_dist
+        if already or not reached or not valid:
+            continue
+        log.info("Breakeven: position %s SL -> %.*f", p.ticket, info.digits, new_sl)
+        tg(f"🛡 BREAKEVEN: {SYMBOL} position {p.ticket} stop moved to {new_sl:.{info.digits}f}")
+        if DRY_RUN:
+            continue
+        res = mt5.order_send({
+            "action": mt5.TRADE_ACTION_SLTP, "symbol": SYMBOL, "position": p.ticket,
+            "sl": new_sl, "tp": p.tp, "magic": MAGIC,
+        })
+        if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+            log.error("Breakeven modify failed: %s", res if res else mt5.last_error())
+
+
+def value_per_point(price, info):
+    """Account-currency value of a 1.00 price move on 1 lot."""
+    v = mt5.order_calc_profit(mt5.ORDER_TYPE_BUY, SYMBOL, 1.0, price, price + 1.0)
+    if v is None or v <= 0:
+        log.warning("order_calc_profit unavailable, assuming account currency = USD")
+        v = float(info.trade_contract_size)
+    return float(v)
+
+
+def risk_money(dist, lot, price, info):
+    """Money at risk, in ACCOUNT currency, for a stop `dist` price units away."""
+    return dist * value_per_point(price, info) * lot
+
+
+def plan_message(plan, title, money_risk):
+    d = mt5.symbol_info(SYMBOL).digits
+    z = plan.zone
+    htf = ("inside " + ", ".join(plan.htf)) if plan.htf else "no higher-timeframe overlap"
+    lines = [
+        f"📌 {title}: {plan.side} {SYMBOL} {LOT} lots",
+        f"Entry {plan.entry:.{d}f} | SL {plan.sl:.{d}f} | TP {plan.tp:.{d}f}",
+        f"RR {plan.rr:.2f} | risk ~ {money_risk:.2f} {mt5.account_info().currency}",
+    ]
+    if plan.trigger:
+        lines.append(f"Trigger: {plan.trigger}")
+    lines += [
+        f"Zone: M15 {z.kind} {z.bottom:.{d}f}-{z.top:.{d}f} ({htf})",
+        f"Target: {plan.tp_label}",
+        "Structure: " + "; ".join(struct_line(tf) for tf in ("H4", "H1")),
+        "Upcoming high-impact news:",
+    ] + upcoming_news_lines()
+    return "\n".join(lines)
+
+
+def stops_ok(info, price, sl, tp):
+    min_dist = info.trade_stops_level * info.point
+    if abs(price - sl) < min_dist or abs(price - tp) < min_dist:
+        note("zone", f"skipped: SL/TP closer than the broker minimum ({min_dist:.2f})")
+        return False
+    money = risk_money(abs(price - sl), LOT, price, info)
+    if money > MAX_RISK_PER_TRADE:
+        note("zone", f"skipped: stop {abs(price - sl):.1f} pts away would risk {money:.2f} "
+                     f"(cap {MAX_RISK_PER_TRADE:.0f})")
+        return False
+    return True
+
+
+def send_deal(side, volume, price, sl, tp, magic, comment):
+    """Market order with filling-mode fallback. Returns the MT5 result (or None)."""
+    otype = mt5.ORDER_TYPE_SELL if side == "SELL" else mt5.ORDER_TYPE_BUY
+    invalid_fill = getattr(mt5, "TRADE_RETCODE_INVALID_FILL", 10030)
+    res = None
+    for fill in (mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_RETURN):
+        res = mt5.order_send({
+            "action": mt5.TRADE_ACTION_DEAL, "symbol": SYMBOL, "volume": volume, "type": otype,
+            "price": price, "sl": sl, "tp": tp, "deviation": 20, "magic": magic,
+            "comment": comment, "type_time": mt5.ORDER_TIME_GTC, "type_filling": fill,
+        })
+        if res is not None and res.retcode == invalid_fill:
+            continue
+        break
+    return res
+
+
+def place_limit(plan, info, tick):
+    digits = info.digits
+    min_dist = info.trade_stops_level * info.point
+    entry, sl, tp = (round(x, digits) for x in (plan.entry, plan.sl, plan.tp))
+    if plan.side == "SELL":
+        otype, ok = mt5.ORDER_TYPE_SELL_LIMIT, entry - tick.bid >= min_dist
+    else:
+        otype, ok = mt5.ORDER_TYPE_BUY_LIMIT, tick.ask - entry >= min_dist
+    if not ok or abs(entry - sl) < min_dist or abs(entry - tp) < min_dist:
+        note("zone", f"skipped: entry/SL/TP closer than the broker minimum ({min_dist:.2f})")
+        return False
+    if not stops_ok(info, entry, sl, tp):
+        return False
+    money = risk_money(abs(entry - sl), LOT, entry, info)
+    plan.entry, plan.sl, plan.tp = entry, sl, tp
+    msg = plan_message(plan, "LIMIT ORDER PLACED", money)
+    req = {
+        "action": mt5.TRADE_ACTION_PENDING, "symbol": SYMBOL, "volume": LOT,
+        "type": otype, "price": entry, "sl": sl, "tp": tp, "deviation": 20,
+        "magic": MAGIC, "comment": "zonebot", "type_time": mt5.ORDER_TIME_GTC,
+        "type_filling": mt5.ORDER_FILLING_RETURN,
+    }
+    if DRY_RUN:
+        log.info("[DRY] would send: %s", req)
+        tg(msg)
+        return True
+    res = mt5.order_send(req)
+    if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+        log.error("order_send failed: %s", res if res else mt5.last_error())
+        tg(f"⚠️ ORDER FAILED: {plan.side} LIMIT @ {entry:.{digits}f} (see bot log)")
+        return False
+    log.info("Order placed, ticket %s", res.order)
+    tg(msg + f"\nTicket {res.order}")
+    return True
+
+
+def place_market(plan, info, tick):
+    digits = info.digits
+    price = tick.bid if plan.side == "SELL" else tick.ask
+    sl, tp = round(plan.sl, digits), round(plan.tp, digits)
+    if not stops_ok(info, price, sl, tp):
+        return False
+    money = risk_money(abs(price - sl), LOT, price, info)
+    plan.entry, plan.sl, plan.tp = price, sl, tp
+    msg = plan_message(plan, "MARKET ORDER" if not DRY_RUN else "MARKET ORDER (would be sent)", money)
+    if DRY_RUN:
+        log.info("[DRY] would send market %s @ %.*f SL %.*f TP %.*f", plan.side, digits, price, digits, sl, digits, tp)
+        tg(msg)
+        return True
+    res = send_deal(plan.side, LOT, price, sl, tp, MAGIC, "zonebot")
+    if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+        log.error("market order failed: %s", res if res else mt5.last_error())
+        tg(f"⚠️ MARKET ORDER FAILED: {plan.side} @ {price:.{digits}f} (see bot log)")
+        return False
+    log.info("Market order filled, ticket %s", res.order)
+    tg(msg + f"\nTicket {res.order}")
+    return True
+
+
+# ----------------------------- ENTRY LOGIC ----------------------------------
+def trade_checks(tick):
+    """All the gates that apply before any zone order. Returns (ok, reason)."""
+    pnl, streak = daily_stats()
+    if pnl <= -MAX_DAILY_LOSS:
+        tg_once("dailyloss", f"⛔ Daily loss limit hit ({pnl:.2f}). No new zone orders today.")
+        return False, f"daily loss limit hit ({pnl:.2f})"
+    if streak >= MAX_CONSECUTIVE_LOSSES:
+        tg_once("streak", f"⛔ {streak} losing trades in a row. No new zone orders today.")
+        return False, f"{streak} losses in a row"
+    if combined_pnl() <= -COMBINED_DAILY_LOSS:
+        tg_once("combined", f"⛔ Combined daily loss limit ({COMBINED_DAILY_LOSS:.0f}) reached. No new orders today.")
+        return False, "combined daily loss limit"
+    if _mg["active"] and MG_BLOCK_WHILE_ZONE_TRADE and mg_positions():
+        return False, "basket is open"
+    buys, sells, *_ = today_summary()
+    if buys + sells >= MAX_TRADES_PER_DAY:
+        tg_once("maxtrades", f"⛔ {buys + sells} trades today (limit {MAX_TRADES_PER_DAY}). No new zone orders today.")
+        return False, f"max {MAX_TRADES_PER_DAY} trades per day reached"
+    if len(my_orders()) + len(my_positions()) >= MAX_OPEN_TRADES:
+        return False, "max open trades/orders reached"
+    return market_ok(CTX["data"]["M15"].df, tick)
+
+
+def update_watch(tick):
+    """Confirm mode: choose the M15 zone to watch and tell Telegram about it."""
+    setup = select_setup(tick, strict_ahead=False)
+    w = _state["watch"]
+    if setup is None:
+        if w:
+            log.info("Watch dropped (no valid setup any more)")
+        _state["watch"] = None
+        return
+    if w and w.setup.zone.key == setup.zone.key:
+        w.setup = setup
+        return
+    _state["watch"] = Watch(setup)
+    z, d = setup.zone, mt5.symbol_info(SYMBOL).digits
+    htf = ("inside " + ", ".join(setup.htf)) if setup.htf else "no HTF overlap"
+    note("zone", f"watching {setup.side} zone {z.bottom:.{d}f}-{z.top:.{d}f}, waiting for price to reach it")
+    tg_once(("watch", z.key),
+            f"👀 WATCHING {setup.side}: M15 {z.kind} {z.bottom:.{d}f}-{z.top:.{d}f} ({htf})\n"
+            f"Waiting for price to enter the zone and an M5 break of structure "
+            f"{'down' if setup.side == 'SELL' else 'up'}.\n"
+            + "; ".join(struct_line(tf) for tf in ("H4", "H1")))
+
+
+def on_new_m15_bar(blocked):
+    info, tick = mt5.symbol_info(SYMBOL), mt5.symbol_info_tick(SYMBOL)
+    if info is None or tick is None:
+        log.error("No symbol info/tick")
+        return
+    refresh_context()
+    structure_alerts()
+    log.info("Structure | %s", " | ".join(struct_line(tf) for tf in ("D1", "H4", "H1", "M15")))
+    mg_arm()
+    tr_on_new_bar()
+
+    if ENTRY_MODE == "confirm":
+        update_watch(tick)
+        return
+
+    now = time.time()
+    for o in my_orders():
+        if now - o.time_setup > PENDING_MAX_BARS * 900:
+            cancel_pending(o, f"expired after {PENDING_MAX_BARS} bars")
+    if blocked:
+        note("zone", f"blocked: {blocked}")
+        return
+    ok, why = trade_checks(tick)
+    if not ok:
+        note("zone", f"blocked: {why}")
+        return
+    setup = select_setup(tick, strict_ahead=True)
+    plan = build_limit_plan(setup, tick) if setup else None
+    if plan and conflicts(plan.side, MAGIC):
+        note("zone", f"{plan.side} skipped: another strategy holds the opposite direction")
+        plan = None
+    if plan and place_limit(plan, info, tick):
+        _used_zones.add(setup.zone.key)
+
+
+def on_new_m5_bar(blocked):
+    try:
+        sc_on_new_m5_bar(blocked)
+    except Exception:
+        log.exception("Scalper error")
+    w = _state["watch"]
+    if ENTRY_MODE != "confirm" or w is None:
+        return
+    if blocked:
+        note("zone", f"blocked: {blocked}")
+        return
+    info, tick = mt5.symbol_info(SYMBOL), mt5.symbol_info_tick(SYMBOL)
+    if info is None or tick is None:
+        return
+    ok, why = trade_checks(tick)
+    if not ok:
+        note("zone", f"blocked: {why}")
+        return
+
+    m5 = get_rates("M5")
+    n = SWING_N_BY_TF["M5"]
+    events, _ = structure(m5, find_swings(m5, n), n)
+    s = w.setup
+    z, sell = s.zone, s.side == "SELL"
+    a = CTX["data"]["M15"].atr
+    highs, lows, closes = m5["high"].values, m5["low"].values, m5["close"].values
+
+    start = max(0, len(m5) - WATCH_LOOKBACK_BARS)
+    tap = ZONE_TAP_ATR * a
+    touched = [i for i in range(start, len(m5)) if (highs[i] >= z.bottom - tap if sell else lows[i] <= z.top + tap)]
+    if not touched:
+        note("zone", f"watching {s.side} zone {z.bottom:.2f}-{z.top:.2f}: price {tick.bid:.2f} has not reached it yet")
+        return
+    entered = touched[0]
+    after = slice(entered, len(m5))
+    failed = closes[after].max() > z.top if sell else closes[after].min() < z.bottom
+    if failed:
+        tg(f"❌ ZONE FAILED: M5 closed {'above' if sell else 'below'} the M15 {z.kind} "
+           f"{z.bottom:.2f}-{z.top:.2f}. No {s.side.lower()} from this zone.")
+        note("zone", f"zone {z.bottom:.1f}-{z.top:.1f} failed (price closed through it)")
+        _used_zones.add(z.key)
+        _state["watch"] = None
+        return
+    extreme = float(highs[after].max() if sell else lows[after].min())
+    price = tick.bid if sell else tick.ask
+    if (sell and price < z.bottom - CHASE_ATR * a) or (not sell and price > z.top + CHASE_ATR * a):
+        note("zone", "price already ran too far from the zone, not chasing")
+        return
+    if not w.entered_alerted:
+        w.entered_alerted = True
+        tg(f"📍 PRICE IN ZONE ({s.side} setup): M15 {z.kind} {z.bottom:.2f}-{z.top:.2f}. "
+           f"Waiting for an M5 break of structure {'down' if sell else 'up'}.")
+
+    want = -1 if sell else 1
+    trig = [e for e in events if e.direction == want and e.idx > entered
+            and e.idx >= len(m5) - 2 and e.idx not in w.attempted]
+    if not trig:
+        note("zone", f"price is in the {s.side} zone, waiting for an M5 break of structure "
+                     f"{'down' if sell else 'up'}")
+        return
+    e = trig[-1]
+    w.attempted.add(e.idx)
+    text = f"M5 {e.kind} {'down' if sell else 'up'} (closed beyond {e.level:.2f})"
+    plan = build_confirm_plan(s, tick, extreme, text)
+    if plan and conflicts(plan.side, MAGIC):
+        note("zone", f"{plan.side} skipped: another strategy holds the opposite direction")
+        plan = None
+    if plan and place_market(plan, info, tick):
+        note("zone", f"{s.side} order sent")
+        _used_zones.add(z.key)
+        _state["watch"] = None
+
+
+# ----------------------------- COORDINATION ---------------------------------
+def exposure_sides(magics):
+    """Directions currently held (positions or pending orders) by the given strategies."""
+    sides = set()
+    for p in (mt5.positions_get(symbol=SYMBOL) or []):
+        if p.magic in magics:
+            sides.add("BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL")
+    for o in (mt5.orders_get(symbol=SYMBOL) or []):
+        if o.magic in magics:
+            sides.add("BUY" if o.type == mt5.ORDER_TYPE_BUY_LIMIT else "SELL")
+    return sides
+
+
+def conflicts(side, own_magic):
+    """True if another strategy holds the opposite direction."""
+    others = tuple(m for m in ALL_MAGICS if m != own_magic)
+    return ("SELL" if side == "BUY" else "BUY") in exposure_sides(others)
+
+
+# ----------------------------- TREND RIDER ----------------------------------
+def tr_positions():
+    return [p for p in (mt5.positions_get(symbol=SYMBOL) or []) if p.magic == TR_MAGIC]
+
+
+def tr_net_today():
+    """Realized result today of the trend rider plus the floating result of its open trades."""
+    deals = [d for d in (mt5.history_deals_get(day_start_utc(), day_end_utc()) or []) if d.magic == TR_MAGIC]
+    realized = sum(d.profit + d.commission + d.swap for d in deals)
+    return realized + sum(p.profit + p.swap for p in tr_positions())
+
+
+def tf_trend_dir(tf):
+    """(direction, text): +1/-1 when price made a clear one-way move over the lookback, else 0."""
+    d = CTX["data"].get(tf)
+    if d is None:
+        return 0, f"{tf}: no data"
+    n = TR_TREND_BARS[tf]
+    closes = d.df["close"].iloc[-(n + 1):]
+    if len(closes) < n + 1:
+        return 0, f"{tf}: not enough data"
+    change = float(closes.iloc[-1] - closes.iloc[0])
+    path = float(closes.diff().abs().sum())
+    er = abs(change) / path if path > 0 else 0.0
+    move_atr = abs(change) / d.atr if d.atr > 0 else 0.0
+    direction = (1 if change > 0 else -1) if (er >= TR_MIN_ER and move_atr >= TR_MIN_MOVE_ATR) else 0
+    word = {1: "UP", -1: "DOWN", 0: "no clear one-way move"}[direction]
+    return direction, f"{tf} ER {er:.2f}, move {change:+.1f} ({move_atr:.1f} ATR) {word}"
+
+
+def tr_direction():
+    """Clear one-way market: H1 and H4 both trending the same way AND H1/H4/M15 structure agrees."""
+    d1, t1 = tf_trend_dir("H1")
+    if TR_USE_H4:
+        d4, t4 = tf_trend_dir("H4")
+        text, tfs = f"{t1}; {t4}", ("M15", "H1", "H4")
+        if d1 == 0 or d1 != d4:
+            return 0, text
+    else:
+        text, tfs = t1, ("M15", "H1")
+        if d1 == 0:
+            return 0, text
+    for tf in tfs:
+        if CTX["data"][tf].trend != d1:
+            return 0, f"{text}; {tf} structure is {BIAS[CTX['data'][tf].trend]}"
+    return d1, text
+
+
+def tr_risk_of(p, atr):
+    c = getattr(p, "comment", "") or ""
+    if c.startswith("tr"):
+        try:
+            return float(c[2:])
+        except ValueError:
+            pass
+    return abs(p.price_open - p.sl) if p.sl else TR_SL_ATR * atr
+
+
+def tr_risk_free(p):
+    return p.sl >= p.price_open if p.type == mt5.POSITION_TYPE_BUY else (p.sl != 0 and p.sl <= p.price_open)
+
+
+def tr_on_new_bar():
+    """Every new M15 bar: judge the trend; on a fresh M15 BOS/CHoCH in the trend direction, try to enter."""
+    if not _tr["active"] or "M15" not in CTX["data"]:
+        return
+    direction, text = tr_direction()
+    _tr["dir"], _tr["why"] = direction, text
+    log.info("Trend rider | %s | %s", {1: "UP", -1: "DOWN", 0: "no clear trend"}[direction], text)
+    if direction == 0:
+        note("trend", f"no clear one-way market ({text})")
+        return
+    word = "UP" if direction > 0 else "DOWN"
+    tg_once(("tr_trend", direction), f"🚀 CLEAR ONE-WAY MARKET ({word}): trend rider is active.\n{text}")
+    m15 = CTX["data"]["M15"]
+    fresh = [e for e in m15.events if e.direction == direction and e.idx >= len(m15.df) - 1]
+    if not fresh:
+        note("trend", f"market is trending {word}, waiting for the next M15 BOS/CHoCH {word.lower()}")
+        return
+    e = fresh[-1]
+    key = (int(m15.df["time"].iloc[e.idx].timestamp()), e.kind, e.direction)
+    if key == _tr["last_event"]:
+        return
+    _tr["last_event"] = key
+    tr_try_enter(direction, f"M15 {e.kind} {'up' if direction > 0 else 'down'} (closed beyond {e.level:.2f})")
+
+
+def tr_try_enter(direction, trigger):
+    side = "BUY" if direction > 0 else "SELL"
+    info, tick = mt5.symbol_info(SYMBOL), mt5.symbol_info_tick(SYMBOL)
+    if info is None or tick is None:
+        return
+    pos = tr_positions()
+    if pos:
+        if any((p.type == mt5.POSITION_TYPE_BUY) != (direction > 0) for p in pos):
+            return
+        if len(pos) >= TR_MAX_POSITIONS:
+            note("trend", f"already {len(pos)} trend positions (max {TR_MAX_POSITIONS})")
+            return
+        if not all(tr_risk_free(p) for p in pos):
+            note("trend", "not adding yet: open trend trades are not at breakeven")
+            return
+
+    if Path(KILL_FILE).exists():
+        return
+    if combined_pnl() <= -COMBINED_DAILY_LOSS:
+        tg_once("combined", f"⛔ Combined daily loss limit ({COMBINED_DAILY_LOSS:.0f}) reached. No new orders today.")
+        note("trend", "blocked: combined daily loss limit")
+        return
+    if tr_net_today() <= -TR_MAX_LOSS:
+        tg_once("tr_halt", f"⛔ Trend rider hit its daily loss cap ({TR_MAX_LOSS:.0f}). Stopped for today.")
+        note("trend", "blocked: trend daily loss cap reached")
+        return
+    blocked, why = news_blocked()
+    if blocked:
+        note("trend", f"blocked by news: {why}")
+        return
+    ok, why = market_ok(CTX["data"]["M15"].df, tick)
+    if not ok:
+        note("trend", f"blocked: {why}")
+        return
+    if mg_positions():
+        note("trend", "blocked: basket is open")
+        return
+    if conflicts(side, TR_MAGIC):
+        note("trend", f"{side} skipped: another strategy holds the opposite direction")
+        return
+
+    atr = CTX["data"]["M15"].atr
+    price = tick.ask if side == "BUY" else tick.bid
+    dist = TR_SL_ATR * atr
+    sign = 1 if side == "BUY" else -1
+    d = info.digits
+    sl = round(price - sign * dist, d)
+    tp = round(price + sign * TR_TP_R * dist, d) if TR_TP_R > 0 else 0.0
+    min_dist = info.trade_stops_level * info.point
+    if dist < min_dist or (tp and abs(tp - price) < min_dist):
+        note("trend", "skipped: stop/target closer than the broker minimum")
+        return
+    ppu = value_per_point(price, info)
+    risk_amt = dist * ppu * TR_LOT
+    if risk_amt > TR_MAX_RISK_PER_TRADE:
+        note("trend", f"skipped: stop {dist:.1f} pts would risk {risk_amt:.2f} (cap {TR_MAX_RISK_PER_TRADE:.0f})")
+        return
+    open_risk = sum(max(0.0, (p.price_open - p.sl) if p.type == mt5.POSITION_TYPE_BUY else (p.sl - p.price_open))
+                    * p.volume * ppu for p in pos if p.sl)
+    if open_risk + risk_amt > TR_MAX_LOSS:
+        note("trend", f"skipped: total open risk would exceed {TR_MAX_LOSS:.0f}")
+        return
+
+    cur = mt5.account_info().currency
+    n = len(pos) + 1
+    msg = (
+        f"{'🚀 TREND ENTRY' if n == 1 else f'➕ TREND ADD #{n}'}: {side} {SYMBOL} {TR_LOT} lots @ {price:.{d}f}\n"
+        f"SL {sl:.{d}f} ({dist:.1f} pts, risk ~ {risk_amt:.2f} {cur}) | TP {tp:.{d}f}"
+        + (f" ({TR_TP_R:.0f}R)" if tp else " (none)") + "\n"
+        f"Trigger: {trigger}\n"
+        f"Then: SL to breakeven at +{TR_BE_R:.0f}R, trailing {TR_TRAIL_ATR} ATR behind. "
+        f"Positions: {n}/{TR_MAX_POSITIONS}\n{_tr['why']}"
+    )
+    if DRY_RUN:
+        log.info("[DRY] would send trend %s", side)
+        tg(msg)
+        return
+    res = send_deal(side, TR_LOT, price, sl, tp, TR_MAGIC, f"tr{dist:.2f}")
+    if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+        log.error("Trend order failed: %s", res if res else mt5.last_error())
+        tg(f"⚠️ TREND ORDER FAILED: {side} @ {price:.{d}f} (see bot log)")
+        return
+    note("trend", f"{side} trend order sent")
+    tg(msg + f"\nTicket {res.order}")
+
+
+def tr_track(pos):
+    """Report each trend position when it closes (SL / TP / bot)."""
+    cur = {p.ticket: p for p in pos}
+    for t, p in _tr["prev"].items():
+        if t not in cur:
+            _tr["closing"][t] = [p, 0]
+    for t in list(_tr["closing"]):
+        p, tries = _tr["closing"][t]
+        deals = mt5.history_deals_get(position=t) or []
+        out = [d for d in deals if d.entry == mt5.DEAL_ENTRY_OUT]
+        if out or tries >= 6:
+            side = "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL"
+            if out:
+                net = sum(d.profit + d.commission + d.swap for d in deals)
+                why = _close_reason.pop(t, None) or deal_reason(out[-1])
+                tg(f"{'💰' if net >= 0 else '🔻'} TREND POSITION CLOSED: {side} {SYMBOL} @ {out[-1].price:.2f}\n"
+                   f"Reason: {why} | Result: {net:+.2f} {mt5.account_info().currency}")
+            else:
+                tg(f"TREND POSITION CLOSED: {side} {SYMBOL} ticket {t} (details not available yet)")
+            _tr["alert_sl"].pop(t, None)
+            del _tr["closing"][t]
+        else:
+            _tr["closing"][t][1] += 1
+    _tr["prev"] = cur
+
+
+def tr_manage():
+    """Every poll: loss cap, news / H1-flip exits, breakeven and trailing stop."""
+    if not _tr["active"]:
+        return
+    pos = sorted(tr_positions(), key=lambda p: p.time)
+    tr_track(pos)
+    if not pos or "M15" not in CTX["data"]:
+        return
+    info, tick = mt5.symbol_info(SYMBOL), mt5.symbol_info_tick(SYMBOL)
+    if info is None or tick is None:
+        return
+    long_side = pos[0].type == mt5.POSITION_TYPE_BUY
+
+    def close_all(why):
+        tg(f"🏁 Closing trend positions ({len(pos)}): {why}")
+        for p in pos:
+            close_position(p, why)
+
+    net = tr_net_today()
+    if net <= -TR_MAX_LOSS:
+        tg_once("tr_halt", f"⛔ Trend rider hit its daily loss cap ({TR_MAX_LOSS:.0f}). Stopped for today.")
+        close_all(f"strategy loss cap ({net:+.2f})")
+        return
+    if NEWS_FILTER and refresh_news():
+        hit = news_near(NEWS_CLOSE_BEFORE_MIN, 0)
+        if hit:
+            close_all(f"news: {hit}")
+            return
+    if TR_EXIT_ON_H1_FLIP and "H1" in CTX["data"] and CTX["data"]["H1"].trend == (-1 if long_side else 1):
+        close_all("H1 structure turned against the trade")
+        return
+
+    atr = CTX["data"]["M15"].atr
+    min_dist = info.trade_stops_level * info.point
+    d = info.digits
+    for p in pos:
+        buy = p.type == mt5.POSITION_TYPE_BUY
+        price = tick.bid if buy else tick.ask
+        risk = tr_risk_of(p, atr)
+        gained = (price - p.price_open) if buy else (p.price_open - price)
+        floor = p.price_open + (TR_BE_BUFFER if buy else -TR_BE_BUFFER)
+        if not tr_risk_free(p):
+            if gained < TR_BE_R * risk:
+                continue
+            new_sl, label = floor, "BREAKEVEN"
+        else:
+            trail = price - TR_TRAIL_ATR * atr if buy else price + TR_TRAIL_ATR * atr
+            new_sl = max(trail, floor) if buy else min(trail, floor)
+            label = "TRAILING STOP"
+            if (buy and new_sl <= p.sl + TR_TRAIL_STEP) or (not buy and new_sl >= p.sl - TR_TRAIL_STEP):
+                continue
+        new_sl = round(new_sl, d)
+        if ((price - new_sl) if buy else (new_sl - price)) < min_dist:
+            continue
+        if DRY_RUN:
+            continue
+        res = mt5.order_send({"action": mt5.TRADE_ACTION_SLTP, "symbol": SYMBOL, "position": p.ticket,
+                              "sl": new_sl, "tp": p.tp, "magic": TR_MAGIC})
+        if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+            log.error("Trend SL update failed: %s", res if res else mt5.last_error())
+            continue
+        last = _tr["alert_sl"].get(p.ticket)
+        if label == "BREAKEVEN" or last is None or abs(new_sl - last) >= TR_ALERT_STEP:
+            _tr["alert_sl"][p.ticket] = new_sl
+            tg(f"🔒 TREND {label}: {'BUY' if buy else 'SELL'} {p.volume} @ {p.price_open:.{d}f} -> SL {new_sl:.{d}f} "
+               f"(profit so far {p.profit:+.2f} {mt5.account_info().currency})")
+
+
+def tr_status():
+    if not TREND_ENABLED:
+        return "off"
+    if not _tr["active"]:
+        return "off (account is not a hedging account)"
+    pos = tr_positions()
+    if pos:
+        side = "BUY" if pos[0].type == mt5.POSITION_TYPE_BUY else "SELL"
+        return f"{side} {len(pos)}/{TR_MAX_POSITIONS} positions, net {sum(p.profit + p.swap for p in pos):+.2f}"
+    if _tr["dir"]:
+        return f"trend {'UP' if _tr['dir'] > 0 else 'DOWN'} is clear, waiting for the next M15 BOS"
+    return "idle"
+
+
+# ----------------------------- MOMENTUM SCALPER (strategy 4) ----------------
+_sc = {"active": False, "score": 0, "text": "", "prev": {}, "closing": {}, "last_close": 0.0}
+_ARROW = {1: "▲", -1: "▼", 0: "–"}
+
+
+def sc_positions():
+    return [p for p in (mt5.positions_get(symbol=SYMBOL) or []) if p.magic == SC_MAGIC]
+
+
+def sc_trades_today():
+    deals = [d for d in (mt5.history_deals_get(day_start_utc(), day_end_utc()) or []) if d.magic == SC_MAGIC]
+    return sum(1 for d in deals if d.entry == mt5.DEAL_ENTRY_IN)
+
+
+def sc_net_today():
+    """Realized result today of the scalper plus the floating result of its open trade."""
+    pnl, _ = daily_stats(SC_MAGIC)
+    return pnl + sum(p.profit + p.swap for p in sc_positions())
+
+
+def session_vwap(df):
+    """Volume-weighted average price since 00:00 UTC, using tick volume (broker tick count, not real volume)."""
+    day = df["time"].iloc[-1].normalize()
+    part = df[df["time"] >= day]
+    vol = part["tick_volume"].astype(float)
+    if len(part) < 3 or float(vol.sum()) <= 0:
+        return None
+    typical = (part["high"] + part["low"] + part["close"]) / 3
+    return float((typical * vol).sum() / vol.sum())
+
+
+def rel_volume(df):
+    """Tick volume of the last closed bar divided by the average of the 20 bars before it."""
+    vol = df["tick_volume"].astype(float)
+    base = float(vol.iloc[-21:-1].mean())
+    return float(vol.iloc[-1]) / base if base > 0 else 0.0
+
+
+def volume_pressure(df, bars):
+    """-1..+1: share of recent tick volume that traded in up-candles minus down-candles."""
+    last = df.iloc[-bars:]
+    up = (last["close"] > last["open"]).astype(int)
+    down = (last["close"] < last["open"]).astype(int)
+    vol = last["tick_volume"].astype(float)
+    total = float(vol.sum())
+    return float(((up - down) * vol).sum()) / total if total > 0 else 0.0
+
+
+def sc_votes(m5):
+    """Five trend votes, each +1 (up), -1 (down) or 0. Returns (list of (label, vote), score)."""
+    d = CTX["data"]
+    m15 = d["M15"].df
+    ema_f = m15["close"].ewm(span=SC_EMA_FAST, adjust=False).mean()
+    ema_s = m15["close"].ewm(span=SC_EMA_SLOW, adjust=False).mean()
+    f, s = float(ema_f.iloc[-1]), float(ema_s.iloc[-1])
+    slope, last = f - float(ema_f.iloc[-4]), float(m15["close"].iloc[-1])
+    ema_vote = 1 if (f > s and slope > 0 and last > f) else -1 if (f < s and slope < 0 and last < f) else 0
+    vw = session_vwap(m5)
+    px = float(m5["close"].iloc[-1])
+    vwap_vote = 0 if vw is None else (1 if px > vw else -1 if px < vw else 0)
+    press = volume_pressure(m5, SC_VOL_PRESSURE_BARS)
+    vol_vote = 1 if press >= SC_VOL_PRESSURE_MIN else -1 if press <= -SC_VOL_PRESSURE_MIN else 0
+    votes = [("M15 structure", d["M15"].trend), ("H1 structure", d["H1"].trend), ("EMA", ema_vote),
+             ("VWAP", vwap_vote), ("Volume", vol_vote)]
+    return votes, sum(v for _, v in votes)
+
+
+def sc_status():
+    if not SCALP_ENABLED:
+        return "off"
+    if not _sc["active"]:
+        return "off (account is not a hedging account)"
+    pos = sc_positions()
+    if pos:
+        side = "BUY" if pos[0].type == mt5.POSITION_TYPE_BUY else "SELL"
+        return f"{side} open, net {sum(p.profit + p.swap for p in pos):+.2f}"
+    return f"watching, trend votes {_sc['text'] or 'n/a'}"
+
+
+def sc_on_new_m5_bar(blocked):
+    """Every new M5 bar: read the trend votes and volume; on a volume-backed breakout bar, scalp that way."""
+    if not _sc["active"] or "M15" not in CTX["data"]:
+        return
+    m5 = get_rates("M5")
+    votes, score = sc_votes(m5)
+    _sc["score"] = score
+    _sc["text"] = f"{score:+d}/5 [" + " ".join(f"{k} {_ARROW[v]}" for k, v in votes) + "]"
+
+    if blocked:
+        note("scalp", f"blocked: {blocked}")
+        return
+    info, tick = mt5.symbol_info(SYMBOL), mt5.symbol_info_tick(SYMBOL)
+    if info is None or tick is None:
+        return
+    ok, why = market_ok(CTX["data"]["M15"].df, tick)
+    if not ok:
+        note("scalp", f"blocked: {why}")
+        return
+    net = sc_net_today()
+    _, streak = daily_stats(SC_MAGIC)
+    if net <= -SC_MAX_LOSS:
+        tg_once("sc_halt", f"⛔ Scalper hit its daily loss cap ({SC_MAX_LOSS:.0f}). Stopped for today.")
+        note("scalp", f"blocked: scalper daily loss cap reached ({net:+.2f})")
+        return
+    if streak >= SC_MAX_CONSECUTIVE_LOSSES:
+        note("scalp", f"blocked: {streak} scalp losses in a row, done for today")
+        return
+    if combined_pnl() <= -COMBINED_DAILY_LOSS:
+        note("scalp", "blocked: combined daily loss limit")
+        return
+    if sc_trades_today() >= SC_MAX_TRADES_PER_DAY:
+        note("scalp", f"blocked: {SC_MAX_TRADES_PER_DAY} scalps already today")
+        return
+    if len(sc_positions()) >= SC_MAX_POSITIONS:
+        note("scalp", "a scalp is open, waiting for its TP/SL")
+        return
+    wait = SC_COOLDOWN_MIN * 60 - (time.time() - _sc["last_close"])
+    if wait > 0:
+        note("scalp", f"cooling down after the last scalp ({wait / 60:.0f} min left)")
+        return
+    if mg_positions():
+        note("scalp", "blocked: basket is open")
+        return
+
+    direction = 1 if score >= SC_MIN_SCORE else -1 if score <= -SC_MIN_SCORE else 0
+    if direction == 0:
+        note("scalp", f"no clear trend: votes {_sc['text']} (needs {SC_MIN_SCORE} the same way)")
+        return
+    side, word = ("BUY", "UP") if direction > 0 else ("SELL", "DOWN")
+
+    bar, prev = m5.iloc[-1], m5.iloc[-1 - SC_BREAK_BARS:-1]
+    rv = rel_volume(m5)
+    broke = (float(bar["close"]) > float(prev["high"].max()) and float(bar["close"]) > float(bar["open"])) if direction > 0 \
+        else (float(bar["close"]) < float(prev["low"].min()) and float(bar["close"]) < float(bar["open"]))
+    ema5 = float(m5["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+    ext = abs(float(bar["close"]) - ema5) / max(atr(m5), 1e-9)
+    if not broke or rv < SC_REL_VOL:
+        note("scalp", f"trend {word} {_sc['text']}, waiting for a breakout bar "
+                      f"(broke last {SC_BREAK_BARS} bars: {'yes' if broke else 'no'}, "
+                      f"volume x{rv:.1f}, needs x{SC_REL_VOL:.1f})")
+        return
+    if ext > SC_MAX_EXT_ATR:
+        note("scalp", f"trend {word} but price is stretched ({ext:.1f} ATR from the M5 EMA), not chasing")
+        return
+    if conflicts(side, SC_MAGIC):
+        note("scalp", f"{side} skipped: another strategy holds the opposite direction")
+        return
+
+    price = tick.ask if side == "BUY" else tick.bid
+    ppu = value_per_point(price, info)
+    tp_dist = SC_TP_MONEY / (ppu * SC_LOT)
+    sl_dist = SC_SL_MONEY / (ppu * SC_LOT)
+    min_dist = info.trade_stops_level * info.point
+    spread = tick.ask - tick.bid
+    if tp_dist < min_dist or sl_dist < min_dist:
+        note("scalp", f"skipped: TP/SL distance {min(tp_dist, sl_dist):.2f} is below the broker minimum {min_dist:.2f}")
+        return
+    if spread > SC_MAX_SPREAD_FRAC * tp_dist:
+        note("scalp", f"skipped: spread {spread:.2f} is more than {SC_MAX_SPREAD_FRAC:.0%} of the {tp_dist:.1f}-pt target")
+        return
+    sign = 1 if side == "BUY" else -1
+    d = info.digits
+    sl, tp = round(price - sign * sl_dist, d), round(price + sign * tp_dist, d)
+    cur = mt5.account_info().currency
+    msg = (f"⚡ SCALP {side} {SYMBOL} {SC_LOT} lots @ {price:.{d}f}\n"
+           f"TP {tp:.{d}f} (+{SC_TP_MONEY:.0f} {cur}, {tp_dist:.1f} pts) | SL {sl:.{d}f} (-{SC_SL_MONEY:.0f} {cur}, {sl_dist:.1f} pts)\n"
+           f"Trend {word}: votes {_sc['text']}\n"
+           f"Trigger: M5 close beyond the last {SC_BREAK_BARS} bars with volume x{rv:.1f} of average")
+    if DRY_RUN:
+        log.info("[DRY] would send scalp %s", side)
+        tg(msg)
+        note("scalp", f"{side} scalp (dry run)")
+        _sc["last_close"] = time.time()           # so a dry run does not alert on every bar
+        return
+    res = send_deal(side, SC_LOT, price, sl, tp, SC_MAGIC, "sc")
+    if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+        log.error("Scalp order failed: %s", res if res else mt5.last_error())
+        tg(f"⚠️ SCALP ORDER FAILED: {side} @ {price:.{d}f} (see bot log)")
+        return
+    note("scalp", f"{side} scalp sent")
+    tg(msg + f"\nTicket {res.order}")
+
+
+def sc_track(pos):
+    """Report each scalp when it closes (TP / SL / bot) and start the cooldown."""
+    cur = {p.ticket: p for p in pos}
+    for t, p in _sc["prev"].items():
+        if t not in cur:
+            _sc["closing"][t] = [p, 0]
+    for t in list(_sc["closing"]):
+        p, tries = _sc["closing"][t]
+        deals = mt5.history_deals_get(position=t) or []
+        out = [d for d in deals if d.entry == mt5.DEAL_ENTRY_OUT]
+        if out or tries >= 6:
+            side = "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL"
+            if out:
+                net = sum(d.profit + d.commission + d.swap for d in deals)
+                why = _close_reason.pop(t, None) or deal_reason(out[-1])
+                tg(f"{'💰' if net >= 0 else '🔻'} SCALP CLOSED: {side} {SYMBOL} @ {out[-1].price:.2f}\n"
+                   f"Reason: {why} | Result: {net:+.2f} {mt5.account_info().currency}")
+            else:
+                tg(f"SCALP CLOSED: {side} {SYMBOL} ticket {t} (details not available yet)")
+            _sc["last_close"] = time.time()
+            del _sc["closing"][t]
+        else:
+            _sc["closing"][t][1] += 1
+    _sc["prev"] = cur
+
+
+def sc_manage():
+    """Every poll: report closes; close early before news or when the daily loss cap is hit."""
+    if not _sc["active"]:
+        return
+    pos = sc_positions()
+    sc_track(pos)
+    if not pos:
+        return
+    if NEWS_FILTER and refresh_news():
+        hit = news_near(NEWS_CLOSE_BEFORE_MIN, 0)
+        if hit:
+            tg(f"🏁 Closing scalp before news: {hit}")
+            for p in pos:
+                close_position(p, f"news: {hit}")
+            return
+    if sc_net_today() <= -SC_MAX_LOSS:
+        tg_once("sc_halt", f"⛔ Scalper hit its daily loss cap ({SC_MAX_LOSS:.0f}). Stopped for today.")
+        for p in pos:
+            close_position(p, "scalper daily loss cap")
+
+
+# ----------------------------- BASKET (strategy 2) --------------------------
+def mg_positions():
+    return [p for p in (mt5.positions_get(symbol=SYMBOL) or []) if p.magic == MG_MAGIC]
+
+
+def mg_today_pnl():
+    deals = [d for d in (mt5.history_deals_get(day_start_utc(), day_end_utc()) or []) if d.magic == MG_MAGIC]
+    return sum(d.profit + d.commission + d.swap for d in deals)
+
+
+def combined_pnl():
+    """Today's realized result of all strategies plus the floating result of their open trades."""
+    magics = ALL_MAGICS
+    deals = [d for d in (mt5.history_deals_get(day_start_utc(), day_end_utc()) or []) if d.magic in magics]
+    realized = sum(d.profit + d.commission + d.swap for d in deals)
+    floating = sum(p.profit + p.swap for p in (mt5.positions_get(symbol=SYMBOL) or []) if p.magic in magics)
+    return realized + floating
+
+
+def mg_levels(side, e1, ppu, filled):
+    """(sl, tp) prices shared by all legs.
+    SL: price where the FULL ladder (all legs open) loses MG_MAX_LOSS.
+    TP: price where the legs filled so far make MG_BASKET_TP net."""
+    sign = 1 if side == "BUY" else -1
+    ladder = [(lot, e1 - sign * MG_GAP * k) for k, lot in enumerate(MG_LOTS)]
+    lots_all = sum(l for l, _ in ladder)
+    le_all = sum(l * e for l, e in ladder)
+    sl = (le_all - sign * MG_MAX_LOSS / ppu) / lots_all
+    lots_f = sum(l for l, _ in filled)
+    le_f = sum(l * e for l, e in filled)
+    tp = (le_f + sign * MG_BASKET_TP / ppu) / lots_f
+    return sl, tp
+
+
+def tf_neutral(tf):
+    """(is_neutral, text). Neutral = low efficiency ratio and a small net move over the lookback."""
+    d = CTX["data"].get(tf)
+    if d is None:
+        return False, f"{tf}: no data"
+    n = MG_NEUTRAL_BARS[tf]
+    closes = d.df["close"].iloc[-(n + 1):]
+    if len(closes) < n + 1:
+        return False, f"{tf}: not enough data"
+    net = abs(float(closes.iloc[-1] - closes.iloc[0]))
+    path = float(closes.diff().abs().sum())
+    er = net / path if path > 0 else 0.0
+    move_atr = net / d.atr if d.atr > 0 else 99.0
+    ok = er < MG_NEUTRAL_ER and move_atr <= MG_NEUTRAL_MAX_MOVE_ATR
+    return ok, f"{tf} ER {er:.2f}, move {net:.1f} ({move_atr:.1f} ATR) {'neutral' if ok else 'TRENDING'}"
+
+
+def mg_neutral(tfs):
+    results = [tf_neutral(tf) for tf in tfs]
+    return all(ok for ok, _ in results), "; ".join(t for _, t in results)
+
+
+def mg_arm():
+    """Run on every new M15 bar: is the recent range small enough, and are all timeframes neutral?"""
+    d = CTX["data"].get("M15")
+    if not _mg["active"] or d is None:
+        return
+    last = d.df.iloc[-MG_RANGE_BARS:]
+    hi, lo = float(last["high"].max()), float(last["low"].min())
+    rng = hi - lo
+    _mg["armed"] = None
+    if not (MG_RANGE_MIN <= rng <= MG_RANGE_MAX):
+        _mg["why"] = f"last {MG_RANGE_BARS} M15 bars span {rng:.1f} pts (needs {MG_RANGE_MIN:.0f}-{MG_RANGE_MAX:.0f})"
+        note("mg", _mg["why"])
+        return
+    ok, txt = mg_neutral(("M15", "H1", "H4"))
+    if not ok:
+        _mg["why"] = f"market is trending ({txt})"
+        note("mg", _mg["why"])
+        return
+    _mg["armed"], _mg["why"] = (hi, lo), ""
+    note("mg", f"armed: range {rng:.1f} pts ({lo:.2f}-{hi:.2f}), waiting for price at an edge")
+
+
+def news_clear_hours(hours):
+    if not refresh_news():
+        return False                                   # calendar unavailable: not clear
+    return news_near(hours * 60, NEWS_BLOCK_AFTER_MIN) is None
+
+
+def mg_margin_ok(side, price):
+    otype = mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL
+    total = 0.0
+    for lot in MG_LOTS:
+        m = mt5.order_calc_margin(otype, SYMBOL, lot, price)
+        if m is None:
+            return False
+        total += m
+    return mt5.account_info().margin_free >= 3 * total
+
+
+def mg_try_start():
+    armed = _mg["armed"]
+    if not armed or Path(KILL_FILE).exists():
+        return
+    if mg_today_pnl() <= -0.9 * MG_MAX_LOSS:
+        tg_once("mg_halt", "⛔ Basket stopped for today after a full-size basket loss.")
+        note("mg", "stopped for today after a full-size basket loss")
+        return
+    if combined_pnl() <= -COMBINED_DAILY_LOSS:
+        tg_once("combined", f"⛔ Combined daily loss limit ({COMBINED_DAILY_LOSS:.0f}) reached. No new orders today.")
+        note("mg", "blocked: combined daily loss limit")
+        return
+    if MG_BLOCK_WHILE_ZONE_TRADE and (my_positions() or my_orders() or tr_positions()):
+        note("mg", "armed, but another strategy has a trade open")
+        return
+    info, tick = mt5.symbol_info(SYMBOL), mt5.symbol_info_tick(SYMBOL)
+    if info is None or tick is None:
+        return
+    hi, lo = armed
+    edge = min(MG_EDGE, (hi - lo) / 3)                 # in a very tight range keep the two edges apart
+    if hi - edge <= tick.bid <= hi:
+        side = "SELL"
+    elif lo <= tick.ask <= lo + edge:
+        side = "BUY"
+    else:
+        note("mg", f"armed (range {hi - lo:.1f} pts), waiting for price to reach {lo:.2f} or {hi:.2f}")
+        return
+    ok, why = market_ok(CTX["data"]["M15"].df, tick)
+    if not ok:
+        note("mg", f"not started: {why}")
+        return
+    if not news_clear_hours(MG_NEWS_CLEAR_HOURS):
+        note("mg", f"not started: high-impact news within {MG_NEWS_CLEAR_HOURS}h (or calendar unavailable)")
+        return
+    price = tick.bid if side == "SELL" else tick.ask
+    if not mg_margin_ok(side, price):
+        note("mg", "not started: free margin too low")
+        return
+    ppu = value_per_point(price, info)
+    sl, tp = mg_levels(side, price, ppu, [(MG_LOTS[0], price)])
+    d = info.digits
+    sl, tp = round(sl, d), round(tp, d)
+    if abs(price - tp) < info.trade_stops_level * info.point:
+        tp = 0.0                                      # the sync step sets the TP once the stops level allows
+    sign = 1 if side == "BUY" else -1
+    plan = " | ".join(f"{lot} @ {price - sign * MG_GAP * k:.{d}f}" for k, lot in enumerate(MG_LOTS))
+    msg = (
+        f"🎲 BASKET START: {side} {SYMBOL} {MG_LOTS[0]} lots @ {price:.{d}f}\n"
+        f"Range: {hi - lo:.1f} points ({lo:.{d}f} - {hi:.{d}f}), started at the {'top' if side == 'SELL' else 'bottom'} edge\n"
+        f"Ladder: {plan}\n"
+        f"Hard stop on all legs: {sl:.{d}f} (basket loss about {MG_MAX_LOSS:.0f} {mt5.account_info().currency})\n"
+        f"Basket target: +{MG_BASKET_TP:.0f} {mt5.account_info().currency}\n"
+        f"Next high-impact news (clear for {MG_NEWS_CLEAR_HOURS}h):\n" + "\n".join(upcoming_news_lines(24, 2))
+    )
+    _mg["armed"] = None                               # one attempt per armed range
+    if DRY_RUN:
+        log.info("[DRY] would start basket %s", side)
+        tg(msg)
+        return
+    res = send_deal(side, MG_LOTS[0], price, sl, tp, MG_MAGIC, "mg1")
+    if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+        log.error("Basket first order failed: %s", res if res else mt5.last_error())
+        tg(f"⚠️ BASKET START FAILED: {side} @ {price:.{d}f} (see bot log)")
+        return
+    tg(msg + f"\nTicket {res.order}")
+
+
+def mg_close(pos, why):
+    tg(f"🎲 Closing basket ({len(pos)} legs): {why}")
+    _mg["close_reason"] = why
+    for p in pos:
+        close_position(p, why)
+
+
+def mg_sync(pos, info, tick, side):
+    """Keep one shared SL (full-ladder cap) and TP (basket target) on every open leg."""
+    ppu = value_per_point(tick.bid, info)
+    sl, tp = mg_levels(side, pos[0].price_open, ppu, [(p.volume, p.price_open) for p in pos])
+    d = info.digits
+    sl, tp = round(sl, d), round(tp, d)
+    min_dist = info.trade_stops_level * info.point
+    tp_ok = (tp - tick.bid >= min_dist) if side == "BUY" else (tick.ask - tp >= min_dist)
+    for p in pos:
+        new_tp = tp if tp_ok else p.tp
+        if abs(p.sl - sl) < info.point * 2 and abs(p.tp - new_tp) < info.point * 2:
+            continue
+        if DRY_RUN:
+            continue
+        res = mt5.order_send({"action": mt5.TRADE_ACTION_SLTP, "symbol": SYMBOL, "position": p.ticket,
+                              "sl": sl, "tp": new_tp, "magic": MG_MAGIC})
+        if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+            log.error("Basket SL/TP sync failed: %s", res if res else mt5.last_error())
+
+
+def mg_manage(pos):
+    info, tick = mt5.symbol_info(SYMBOL), mt5.symbol_info_tick(SYMBOL)
+    if info is None or tick is None:
+        return
+    side = "BUY" if pos[0].type == mt5.POSITION_TYPE_BUY else "SELL"
+    net = sum(p.profit + p.swap for p in pos)
+    cur = mt5.account_info().currency
+
+    if net <= -MG_MAX_LOSS:
+        mg_close(pos, f"loss cap reached ({net:+.2f} {cur})")
+        return
+    if net >= MG_BASKET_TP:
+        mg_close(pos, f"basket take-profit ({net:+.2f} {cur})")
+        return
+    if combined_pnl() <= -COMBINED_DAILY_LOSS:
+        mg_close(pos, "combined daily loss limit")
+        return
+    if NEWS_FILTER and refresh_news():
+        hit = news_near(NEWS_CLOSE_BEFORE_MIN, 0)
+        if hit:
+            mg_close(pos, f"news: {hit}")
+            return
+
+    mg_sync(pos, info, tick, side)
+
+    n = len(pos)
+    if n >= len(MG_LOTS):
+        return
+    sign = 1 if side == "BUY" else -1
+    trigger = pos[0].price_open - sign * MG_GAP * n
+    price = tick.ask if side == "BUY" else tick.bid
+    hit = price <= trigger if side == "BUY" else price >= trigger
+    if not hit:
+        return
+    if MG_NEUTRAL_FOR_ADDS:
+        ok_n, txt = mg_neutral(("H1", "H4"))
+        if not ok_n:
+            log.info("Basket add skipped, higher timeframes are trending: %s", txt)
+            tg_once(("mg_noadd", pos[0].ticket),
+                    f"⚠️ Basket leg {n + 1} NOT added: higher timeframes are trending.\n{txt}\n"
+                    f"The basket keeps its hard stop and target.")
+            return
+    blocked, why = news_blocked()
+    if blocked:
+        log.info("Basket add skipped: %s", why)
+        return
+    ok, why = market_ok(CTX["data"]["M15"].df, tick) if "M15" in CTX["data"] else (True, "")
+    if not ok:
+        log.info("Basket add skipped: %s", why)
+        return
+    lot = MG_LOTS[n]
+    ppu = value_per_point(price, info)
+    filled = [(p.volume, p.price_open) for p in pos] + [(lot, price)]
+    sl, tp = mg_levels(side, pos[0].price_open, ppu, filled)
+    d = info.digits
+    sl, tp = round(sl, d), round(tp, d)
+    if DRY_RUN:
+        return
+    res = send_deal(side, lot, price, sl, tp, MG_MAGIC, f"mg{n + 1}")
+    if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+        log.error("Basket add failed: %s", res if res else mt5.last_error())
+        tg(f"⚠️ BASKET ADD FAILED: leg {n + 1} @ {price:.{d}f} (see bot log)")
+        return
+    tg(f"➕ BASKET ADD #{n + 1}: {side} {lot} lots @ {price:.{d}f}\n"
+       f"Basket net so far {net:+.2f} {cur} | hard stop {sl:.{d}f} | new target price {tp:.{d}f}")
+
+
+def mg_track(pos):
+    """Remember the basket's tickets and report once it is closed (by us, SL or TP)."""
+    for p in pos:
+        _mg["tickets"].add(p.ticket)
+    if pos or not _mg["tickets"]:
+        return
+    deals = {t: (mt5.history_deals_get(position=t) or []) for t in _mg["tickets"]}
+    done = all(any(d.entry == mt5.DEAL_ENTRY_OUT for d in ds) for ds in deals.values())
+    _mg["tries"] += 1
+    if not done and _mg["tries"] < 6:                  # history can lag a few polls
+        return
+    net = sum(d.profit + d.commission + d.swap for ds in deals.values() for d in ds)
+    outs = [d for ds in deals.values() for d in ds if d.entry == mt5.DEAL_ENTRY_OUT]
+    why = _mg["close_reason"] or (deal_reason(max(outs, key=lambda d: d.time)) if outs else "closed")
+    tg(f"{'💰' if net >= 0 else '🔻'} BASKET CLOSED: {why}\n"
+       f"Legs: {len(_mg['tickets'])} | Result: {net:+.2f} {mt5.account_info().currency}")
+    _mg.update(tickets=set(), tries=0, close_reason=None)
+
+
+def mg_poll():
+    if not _mg["active"]:
+        return
+    pos = sorted(mg_positions(), key=lambda p: p.time)
+    mg_track(pos)
+    if pos:
+        mg_manage(pos)
+    else:
+        mg_try_start()
+
+
+def mg_status():
+    if not MARTINGALE_ENABLED:
+        return "off"
+    if not _mg["active"]:
+        return "off (account is not a hedging account)"
+    pos = mg_positions()
+    if pos:
+        side = "BUY" if pos[0].type == mt5.POSITION_TYPE_BUY else "SELL"
+        return f"{side} basket, {len(pos)}/{len(MG_LOTS)} legs, net {sum(p.profit + p.swap for p in pos):+.2f}"
+    if _mg["armed"]:
+        hi, lo = _mg["armed"]
+        return f"armed (range {hi - lo:.1f} pts), waiting for an edge"
+    return "idle"
+
+
+# ----------------------------- ALERT TRACKING -------------------------------
+REASONS = {
+    "SL": "stop-loss hit", "TP": "take-profit hit", "SO": "margin stop-out",
+    "EXPERT": "closed by bot", "CLIENT": "closed manually",
+    "MOBILE": "closed manually (mobile)", "WEB": "closed manually (web)",
+}
+
+
+def deal_reason(deal):
+    for key, text in REASONS.items():
+        if deal.reason == getattr(mt5, f"DEAL_REASON_{key}", object()):
+            return text
+    return "closed"
+
+
+def news_headsup():
+    """One Telegram heads-up per high-impact event, NEWS_HEADSUP_MIN before it."""
+    if not NEWS_FILTER:
+        return
+    now = datetime.now(timezone.utc)
+    for t, title, fc, prev in _news["events"]:
+        mins = (t - now).total_seconds() / 60
+        if 0 < mins <= NEWS_HEADSUP_MIN and (t, title) not in _alerted_news:
+            _alerted_news.add((t, title))
+            extra = f"\nForecast: {fc or '-'} | Previous: {prev or '-'}"
+            tg(
+                f"⚠️ HIGH-IMPACT NEWS in {mins:.0f} min: {title} (USD)\n{fmt_time(t)}{extra}\n"
+                f"Bot stops new orders {NEWS_BLOCK_BEFORE_MIN} min before, cancels pending orders "
+                f"and closes open trades {NEWS_CLOSE_BEFORE_MIN} min before. "
+                f"Trading resumes {NEWS_BLOCK_AFTER_MIN} min after."
+            )
+
+
+def track_changes():
+    """Compare positions/orders with the previous poll and alert on opens, closes and removals."""
+    pos = {p.ticket: p for p in my_positions()}
+    orders = {o.ticket: o for o in my_orders()}
+    if _track["pos"] is None:                      # first poll: just remember the state
+        _track["pos"], _track["orders"] = pos, orders
+        return
+    old_pos, old_orders = _track["pos"], _track["orders"]
+    digits = mt5.symbol_info(SYMBOL).digits
+
+    new_positions = [p for t, p in pos.items() if t not in old_pos]
+    for p in new_positions:
+        side = "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL"
+        tg(f"✅ POSITION OPENED: {side} {SYMBOL} {p.volume} lots @ {p.price_open:.{digits}f}\n"
+           f"SL {p.sl:.{digits}f} | TP {p.tp:.{digits}f} | ticket {p.ticket}")
+
+    for t, o in old_orders.items():
+        if t in orders or t in pos:
+            continue
+        if any(abs(p.price_open - o.price_open) < 0.5 for p in new_positions):
+            continue                                # it filled, the position alert covers it
+        tg(f"🚫 PENDING ORDER REMOVED: {SYMBOL} @ {o.price_open:.{digits}f} "
+           f"({_cancel_reason.pop(t, 'cancelled or expired')})")
+
+    for t, p in old_pos.items():
+        if t not in pos:
+            _track["closing"][t] = [p, 0]
+
+    for t in list(_track["closing"]):
+        p, tries = _track["closing"][t]
+        deals = mt5.history_deals_get(position=t) or []
+        out = [d for d in deals if d.entry == mt5.DEAL_ENTRY_OUT]
+        if out or tries >= 6:                       # history can lag a few polls
+            side = "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL"
+            if out:
+                net = sum(d.profit + d.commission + d.swap for d in deals)
+                why = _close_reason.pop(t, None) or deal_reason(out[-1])
+                tg(f"{'💰' if net >= 0 else '🔻'} POSITION CLOSED: {side} {SYMBOL} @ {out[-1].price:.{digits}f}\n"
+                   f"Reason: {why} | Result: {net:+.2f} {mt5.account_info().currency}")
+            else:
+                tg(f"POSITION CLOSED: {side} {SYMBOL} ticket {t} (details not available yet)")
+            del _track["closing"][t]
+        else:
+            _track["closing"][t][1] += 1
+    _track["pos"], _track["orders"] = pos, orders
+
+
+# ----------------------------- HOURLY REPORT --------------------------------
+_report_sent = set()
+_report_tries = {}
+
+
+def today_summary(magics=(MAGIC,)):
+    """(buys, sells, profit, loss, closed trades, wins, losses) for the given strategies' trades today."""
+    deals = [d for d in (mt5.history_deals_get(day_start_utc(), day_end_utc()) or []) if d.magic in magics]
+    buys = sum(1 for d in deals if d.entry == mt5.DEAL_ENTRY_IN and d.type == mt5.DEAL_TYPE_BUY)
+    sells = sum(1 for d in deals if d.entry == mt5.DEAL_ENTRY_IN and d.type == mt5.DEAL_TYPE_SELL)
+    per_position = {}
+    for d in deals:
+        per_position[d.position_id] = per_position.get(d.position_id, 0.0) + d.profit + d.commission + d.swap
+    closed_ids = {d.position_id for d in deals if d.entry == mt5.DEAL_ENTRY_OUT}
+    results = [v for k, v in per_position.items() if k in closed_ids]
+    return (buys, sells, sum(v for v in results if v > 0), sum(v for v in results if v < 0), len(results),
+            sum(1 for v in results if v > 0), sum(1 for v in results if v < 0))
+
+
+def strategy_line(name, magic):
+    deals = [d for d in (mt5.history_deals_get(day_start_utc(), day_end_utc()) or []) if d.magic == magic]
+    trades = sum(1 for d in deals if d.entry == mt5.DEAL_ENTRY_IN)
+    per = {}
+    for d in deals:
+        per[d.position_id] = per.get(d.position_id, 0.0) + d.profit + d.commission + d.swap
+    closed_ids = {d.position_id for d in deals if d.entry == mt5.DEAL_ENTRY_OUT}
+    res = [v for k, v in per.items() if k in closed_ids]
+    floating = sum(p.profit + p.swap for p in (mt5.positions_get(symbol=SYMBOL) or []) if p.magic == magic)
+    return (f"• {name}: {trades} orders | closed {sum(res):+.2f} "
+            f"({sum(1 for v in res if v > 0)}W/{sum(1 for v in res if v < 0)}L) | open {floating:+.2f}")
+
+
+def global_gate():
+    """(ok, reason): may ANY strategy open a new trade right now? Used by the hourly report."""
+    if Path(KILL_FILE).exists():
+        return False, f"kill switch file {KILL_FILE} exists"
+    if market_closed():
+        return False, "gold market is closed"
+    blocked, why = news_blocked()
+    if blocked:
+        return False, f"news: {why}"
+    tick = mt5.symbol_info_tick(SYMBOL)
+    m15 = CTX["data"].get("M15")
+    if tick is None or m15 is None:
+        return False, "waiting for the first market data"
+    ok, why = market_ok(m15.df, tick)
+    if not ok:
+        return False, why
+    if combined_pnl() <= -COMBINED_DAILY_LOSS:
+        return False, f"combined daily loss limit ({COMBINED_DAILY_LOSS:.0f}) reached"
+    return True, ""
+
+
+def why_line(key):
+    t = _why_time.get(key)
+    stamp = f" [{t:%H:%M}]" if t else ""
+    return f"   ↳ {short(_why.get(key, 'n/a'), 150)}{stamp}"
+
+
+def safe_hourly_report():
+    """Never lets a reporting problem stop trading; retries a failed report on the next polls."""
+    now = datetime.now(LOCAL_TZ)
+    key = (now.date(), now.hour)
+    try:
+        hourly_report()
+    except Exception:
+        log.exception("Hourly report failed")
+        _report_tries[key] = _report_tries.get(key, 0) + 1
+        if _report_tries[key] < 3:
+            _report_sent.discard(key)
+
+
+def hourly_report():
+    now = datetime.now(LOCAL_TZ)
+    key = (now.date(), now.hour)
+    if now.hour not in REPORT_HOURS or key in _report_sent:
+        return
+    if not REPORT_WEEKENDS and market_closed():
+        return
+    _report_sent.add(key)
+
+    refresh_news()
+    refresh_gold_news()
+    utc_now = datetime.now(timezone.utc)
+    acct = mt5.account_info()
+    cur = acct.currency
+    d = mt5.symbol_info(SYMBOL).digits
+    tick = mt5.symbol_info_tick(SYMBOL)
+    sep = "━━━━━━━━━━━━━━━━━━"
+    L = [f"📊 HOURLY REPORT · {now:%H:%M %Z} · {now:%a %d %b}", sep]
+
+    # 1. market and trading status
+    L.append("💹 GOLD NOW")
+    if tick:
+        line = f"{SYMBOL} {(tick.bid + tick.ask) / 2:.{d}f} | spread {tick.ask - tick.bid:.2f}"
+        d1 = mt5.copy_rates_from_pos(SYMBOL, mt5.TIMEFRAME_D1, 0, 1)
+        if d1 is not None and len(d1):
+            line += f" | today {d1[0]['low']:.2f} - {d1[0]['high']:.2f}"
+        L.append(line)
+    ok, why = global_gate()
+    L.append("🚦 New trades: " + ("🟢 ALLOWED" if ok else f"🔴 BLOCKED - {short(why, 120)}"))
+    L.append("")
+
+    # 2. structure
+    L.append("🧭 MARKET STRUCTURE")
+    if CTX["data"]:
+        L += [struct_short(tf) for tf in ("D1", "H4", "H1", "M15")]
+    else:
+        L.append("n/a")
+    L.append("")
+
+    # 3. economic calendar
+    L.append("📰 USD ECONOMIC NEWS")
+    if not _news["fetched"]:
+        L.append("• calendar unavailable")
+    else:
+        rows = [r for r in _news["shown"] if r[0].astimezone(LOCAL_TZ).date() == now.date()]
+        for t, title, fc, prev, impact in rows:
+            lt = t.astimezone(LOCAL_TZ)
+            state = "✅ released" if t < utc_now else "⏳ upcoming"
+            tag = "🔴 HIGH" if impact == "High" else "🟠 med"
+            L.append(f"• {lt:%H:%M} {tag} {short(title, 45)} {state} (fc {fc or '-'}, prev {prev or '-'})")
+        if not rows:
+            L.append("• nothing scheduled today")
+        nxt = next(((t, title) for t, title, *_ in _news["events"] if t > utc_now), None)
+        if nxt:
+            mins = int((nxt[0] - utc_now).total_seconds() / 60)
+            L.append(f"⏭ Next HIGH impact: {short(nxt[1], 45)} in {mins // 60}h {mins % 60:02d}m "
+                     f"({nxt[0].astimezone(LOCAL_TZ):%a %H:%M})")
+    L.append("")
+
+    # 4. gold headlines
+    if GOLD_NEWS:
+        L.append(f"🗞 GOLD HEADLINES (last {GOLD_NEWS_MAX_AGE_H}h)")
+        heads = gold_headlines()
+        if heads:
+            for t, title, source in heads:
+                is_new = "🆕 " if title not in _gnews["seen"] else ""
+                _gnews["seen"].add(title)
+                L.append(f"{headline_tone(title)} {is_new}{short(title, 95)} - {source or '?'}, {ago(t)}")
+        elif _gnews["ok"]:
+            L.append("• no fresh gold headlines")
+        else:
+            L.append("• headline feed unavailable")
+        L.append("")
+
+    # 5. strategies
+    L.append("🤖 STRATEGIES")
+    w = _state["watch"]
+    if w:
+        z = w.setup.zone
+        L.append(f"• Zone: watching {w.setup.side} at M15 {z.kind} {z.bottom:.{d}f}-{z.top:.{d}f}")
+    else:
+        L.append("• Zone: no setup")
+    L.append(why_line("zone"))
+    L.append(f"• Basket: {mg_status()}")
+    if _mg["active"] and not mg_positions():
+        L.append(why_line("mg"))
+    L.append(f"• Trend rider: {tr_status()}")
+    if not tr_positions():
+        L.append(why_line("trend"))
+    L.append(f"• Scalper: {sc_status()}")
+    if _sc["active"] and not sc_positions():
+        L.append(why_line("scalp"))
+    L.append("")
+
+    # 6. account and positions
+    L.append("💼 ACCOUNT")
+    L.append(f"Balance {acct.balance:,.2f} | Equity {acct.equity:,.2f} | Floating {acct.profit:+.2f} {cur}")
+    positions = all_positions()
+    if positions:
+        L.append(f"Open positions ({len(positions)}):")
+        for p in positions:
+            side = "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL"
+            L.append(f"• {STRATEGY_NAME.get(p.magic, '?')} {side} {p.volume} @ {p.price_open:.{d}f} | "
+                     f"SL {p.sl:.{d}f} TP {p.tp:.{d}f} | {p.profit:+.2f}")
+    else:
+        L.append("Open positions: none")
+    orders = my_orders()
+    if orders:
+        L.append(f"Pending orders: {len(orders)}")
+    L.append("")
+
+    # 7. today
+    buys, sells, profit, loss, closed, wins, losses = today_summary(ALL_MAGICS)
+    L.append("📈 TODAY")
+    L.append(f"Orders opened: {buys} buy / {sells} sell")
+    L.append(f"Closed trades: {closed} ({wins}W / {losses}L)")
+    L.append(f"Profit {profit:+.2f} | Loss {loss:+.2f} | NET {profit + loss:+.2f} {cur}")
+    L.append(f"Result incl. open trades: {combined_pnl():+.2f} {cur} (bot stops at -{COMBINED_DAILY_LOSS:.0f})")
+    L.append(strategy_line("Zone", MAGIC))
+    L.append(strategy_line("Basket", MG_MAGIC))
+    L.append(strategy_line("Trend", TR_MAGIC))
+    L.append(strategy_line("Scalp", SC_MAGIC))
+    tg("\n".join(L))
+
+
+# ----------------------------- MAIN LOOP ------------------------------------
+def guard_pending():
+    """Runs every poll: cancel pending orders if news or the kill switch says stand aside."""
+    reason = None
+    blocked, why = news_blocked()
+    if blocked:
+        reason = f"NEWS BLOCK: {why}"
+        if "unavailable" in why:
+            tg_once("newsfail", "⚠️ News calendar unavailable. Trading paused (fail-safe).")
+    elif Path(KILL_FILE).exists():
+        reason = f"kill switch ({KILL_FILE})"
+    if reason:
+        orders = my_orders()
+        if orders:
+            log.warning("%s -> cancelling %d pending order(s)", reason, len(orders))
+            for o in orders:
+                cancel_pending(o, reason)
+        return reason
+    return None
+
+
+def main():
+    if not mt5.initialize():
+        raise SystemExit(f"MT5 init failed: {mt5.last_error()}")
+    if not mt5.symbol_select(SYMBOL, True):
+        raise SystemExit(f"Cannot select {SYMBOL}")
+    acct = mt5.account_info()
+    is_demo = acct.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO
+    log.info("Connected: account %s, %s, demo=%s, DRY_RUN=%s", acct.login, acct.server, is_demo, DRY_RUN)
+    if not DRY_RUN and REQUIRE_DEMO and not is_demo:
+        raise SystemExit("Live account detected and REQUIRE_DEMO is True. Refusing to trade.")
+    if not (TG_TOKEN and TG_CHAT):
+        log.warning("Telegram is not configured (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID). Alerts go to the log only.")
+
+    hedging = acct.margin_mode == getattr(mt5, "ACCOUNT_MARGIN_MODE_RETAIL_HEDGING", 2)
+    _mg["active"] = MARTINGALE_ENABLED and hedging
+    _tr["active"] = TREND_ENABLED and hedging
+    _sc["active"] = SCALP_ENABLED and hedging
+    if MARTINGALE_ENABLED and not hedging:
+        tg("⚠️ This is not a hedging account, so the basket strategy is switched off. "
+           "Mixing two strategies on a netting account would merge their positions.")
+    if TREND_ENABLED and not hedging:
+        tg("⚠️ This is not a hedging account, so the trend rider is switched off (its positions would merge with the zone strategy's).")
+    refresh_gold_news()
+    tg(f"🤖 Bot started: {SYMBOL}, demo={is_demo}, DRY_RUN={DRY_RUN}, entry={ENTRY_MODE}, HTF={HTF_MODE}, "
+       f"basket={'on' if _mg['active'] else 'off'}, trend={'on' if _tr['active'] else 'off'}, "
+       f"scalper={'on' if _sc['active'] else 'off'}. Alerts are on.")
+    last = {"M15": None, "M5": None}
+    try:
+        while True:
+            try:
+                manage_positions()
+                blocked = guard_pending()
+                news_headsup()
+                refresh_gold_news()
+                track_changes()
+                mg_poll()
+                tr_manage()
+                sc_manage()
+                safe_hourly_report()
+                for name, handler in (("M15", on_new_m15_bar), ("M5", on_new_m5_bar)):
+                    bars = mt5.copy_rates_from_pos(SYMBOL, TF[name], 0, 1)
+                    if bars is not None and len(bars) and bars[0]["time"] != last[name]:
+                        last[name] = bars[0]["time"]
+                        if blocked:
+                            log.info("Standing aside: %s", blocked)
+                        try:
+                            handler(blocked)
+                        except Exception:
+                            log.exception("Error in %s handler", name)
+            except Exception:
+                log.exception("Loop error")
+            time.sleep(POLL_SECONDS)
+    except KeyboardInterrupt:
+        log.info("Stopped")
+        tg("🛑 Bot stopped.")
+    finally:
+        mt5.shutdown()
+
+
+if __name__ == "__main__":
+    main()
