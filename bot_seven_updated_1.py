@@ -16,6 +16,13 @@ What changed in v5.1
   * LiqSweep also trades sweeps of recent H1/M15 swing highs and lows (the "Strong Low / Weak High" levels).
   * Scalper no longer sells within 1.5 ATR above support or buys within 1.5 ATR below resistance.
 
+What changed in v5.5
+  * FVG: new independent strategy (fair value gap retrace with the H1 trend; Fibonacci 50-79% depth check, level
+    filter and room-to-run check inside it). Own magic, switch (FVG_ENABLED), loss cap, stats line.
+  * Duplicate guard: a strategy will not open a trade on the same side within DUP_ATR (0.5 ATR) of a trade or pending
+    order another strategy already holds. Opposite sides are always allowed. The basket's own legs are not affected.
+  * Trend rider: pullback-only entries, level filter, room to run, extension filter. Zone strategy: level filter.
+
 What changed in v5 (three NEW independent strategies, each with its own magic number and on/off switch)
   * ZoneSweep : sweep-and-reject at M15 supply/demand zones (price spikes through the zone, then an M5 candle
                 closes back; confirmed by a long wick or a volume surge). Stop beyond the sweep extreme.
@@ -102,11 +109,11 @@ except Exception:                          # on Windows: pip install tzdata
     LOCAL_TZ = timezone.utc
 
 # ----------------------------- CONFIG ---------------------------------------
-SYMBOL = "XAUUSD"            # check your broker's symbol name (XAUUSD.a, GOLD, ...)
+SYMBOL = "XAUUSD.r"            # check your broker's symbol name (XAUUSD.a, GOLD, ...)
 LOT = 0.01
 MAGIC = 26112501
 DRY_RUN = False              # False = send real orders (demo account). True = only log and alert.
-REQUIRE_DEMO = True          # refuse to send real orders on a live account
+REQUIRE_DEMO = False          # refuse to send real orders on a live account
 KILL_FILE = "STOP.txt"       # create this file to pause new orders
 STRATEGIES_INDEPENDENT = True   # True: no strategy looks at what the others hold (opposite trades may coexist)
 
@@ -211,6 +218,13 @@ TR_PULLBACK_BARS = 6         # the dip must have happened within the last N M5 b
 TR_PULLBACK_ATR = 0.3        # "touch" tolerance in M15 ATR
 TR_PULLBACK_COOLDOWN_MIN = 30   # minutes between trend entries (pullback or breakout)
 TR_USE_H4 = False            # False: trend = H1 + M15 only (H4 no longer has to agree)
+TR_BREAKOUT_ENTRY = False    # False: no entry on a fresh M15 BOS/CHoCH (that is usually the end of a run); pullbacks only
+TR_LEVEL_FILTER = True       # no BUY just below resistance / SELL just above support (supply/demand, PDH/PDL, equal highs/lows, swings)
+TR_LEVEL_ATR = 1.5          # "just below/above" = within this many M15 ATR
+TR_ROOM_R = 1.0             # ... and the next opposing level must be at least this many R (stop distances) away
+TR_MAX_EXT_ATR = 2.5        # no entry when price is more than this many M15 ATR away from the M15 EMA20 (chasing)
+ZN_LEVEL_FILTER = True      # zone strategy: no BUY with resistance just ahead / SELL with support just ahead
+ZN_LEVEL_ATR = 1.0          # "just ahead" = within this many M15 ATR of the entry
 
 # Momentum scalper (strategy 4): trend votes + tick volume, fixed money TP and SL
 SCALP_ENABLED = True
@@ -241,6 +255,11 @@ ZONESWEEP_ENABLED = True     # sweep-and-reject at M15 supply/demand zones
 LIQSWEEP_ENABLED = True      # sweep-and-reject at equal highs/lows, previous-day high/low, Asia range
 RETEST_ENABLED = True        # break-and-retest of a broken swing level
 ZS_MAGIC, LS_MAGIC, RT_MAGIC = 26112505, 26112506, 26112507
+FVG_ENABLED = True           # v5.5: fair value gap retracement (independent strategy)
+FVG_MAGIC = 26112508
+# duplicate guard (v5.5): another strategy already holds the SAME side near this price -> do not open a second one
+DUP_GUARD = True
+DUP_ATR = 0.5                # "same level" = within this many M15 ATR of the other trade's entry (opposite side is always allowed)
 NS_LOT = 0.01
 NS_TP_R = 2.0                # take profit as a multiple of the stop distance
 NS_BE_R = 1.0                # stop to breakeven after this many R
@@ -277,6 +296,18 @@ RT_TOL_ATR = 0.3             # how close price must come back to the level to co
 RT_PULLBACK_BARS = 8         # the retest must have happened within the last N M5 bars
 RT_CHASE_ATR = 1.0           # do not enter if price is already this far from the level
 RT_REQUIRE_EMA = True        # M15 EMA20 must be on the trade's side of EMA50
+# fair value gap (FVG): a 3-candle imbalance left by a strong move; trade the first retrace into it, with the trend
+FVG_MIN_ATR, FVG_MAX_ATR = 0.3, 2.5   # gap height in M15 ATR (smaller = noise, larger = too wide to trade)
+FVG_IMPULSE_ATR = 1.0        # the middle candle's body must be at least this many ATR
+FVG_REL_VOL = 1.2            # ... and its tick volume this many times the 20-bar average
+FVG_MAX_AGE_BARS = 40        # the gap must have formed within the last 40 M15 bars (10 hours)
+FVG_PULLBACK_BARS = 6        # the retrace into the gap must have happened within the last N M5 bars
+FVG_TOL_ATR = 0.1            # price pushing through the far edge of the gap by more than this cancels it
+FVG_REQUIRE_H1 = True        # the H1 structure must agree with the gap direction
+FVG_FIB_FILTER = True        # Fibonacci depth: the retrace must be 50%-79% of the impulse leg (discount for buys, premium for sells)
+FVG_FIB_MIN, FVG_FIB_MAX = 0.50, 0.79
+FVG_LEVEL_ATR = 1.5          # no BUY with resistance / SELL with support within this many ATR (and at least FVG_ROOM_R of room)
+FVG_ROOM_R = 1.0
 
 # News filter (economic calendar)
 NEWS_FILTER = True
@@ -304,9 +335,8 @@ GOLD_NEWS_SKIP = ("10 gram", "per gram", "jewel", "tola", "gold rate", "medal", 
 # Telegram: paste your bot token and chat id between the quotes (keep this file private; never post it anywhere).
 #   token   : from @BotFather, looks like "123456789:AAExxxxxxxxxxxxxxxxxxxxxxxx"
 #   chat id : for a channel it looks like "-1001234567890" (keep the minus sign); the bot must be an admin that can post
-TG_TOKEN = "8863332393:AAGLAHE6cfn3Z9FzTJG8cwFmi-H5Nu-YF3U"
-TG_CHAT = "-1005910167454"
-
+TG_TOKEN = "9075645669:AAENRv5V9nRV8bI09qGQdntv2mqU80NHL4A"
+TG_CHAT = "-1005614762457"
 
 STRUCT_ALERT_TFS = ("D1", "H4", "H1")
 REPORT_HOURS = range(24)     # hourly Telegram report, every hour of the day, UK time
@@ -328,12 +358,12 @@ _state = {"watch": None}
 _mg = {"active": False, "armed": None, "tickets": set(), "tries": 0, "close_reason": None, "why": ""}
 CTX = {"data": {}}
 BIAS = {1: "bullish", -1: "bearish", 0: "neutral"}
-ALL_MAGICS = (MAGIC, MG_MAGIC, TR_MAGIC, SC_MAGIC, ZS_MAGIC, LS_MAGIC, RT_MAGIC)
+ALL_MAGICS = (MAGIC, MG_MAGIC, TR_MAGIC, SC_MAGIC, ZS_MAGIC, LS_MAGIC, RT_MAGIC, FVG_MAGIC)
 STRATEGY_NAME = {MAGIC: "Zone", MG_MAGIC: "Basket", TR_MAGIC: "Trend", SC_MAGIC: "Scalp",
-                 ZS_MAGIC: "ZoneSweep", LS_MAGIC: "LiqSweep", RT_MAGIC: "Retest"}
+                 ZS_MAGIC: "ZoneSweep", LS_MAGIC: "LiqSweep", RT_MAGIC: "Retest", FVG_MAGIC: "FVG"}
 _tr = {"active": False, "last_pullback": 0.0, "last_event": None, "prev": {}, "closing": {}, "dir": 0, "why": "", "alert_sl": {}}
 _why = {"zone": "starting up", "trend": "starting up", "mg": "starting up", "scalp": "starting up",
-       "zonesweep": "starting up", "liqsweep": "starting up", "retest": "starting up"}   # last reason each strategy did nothing
+       "zonesweep": "starting up", "liqsweep": "starting up", "retest": "starting up", "fvg": "starting up"}   # last reason each strategy did nothing
 _why_time = {}
 
 
@@ -1286,6 +1316,10 @@ def on_new_m15_bar(blocked):
         return
     setup = select_setup(tick, strict_ahead=True)
     plan = build_limit_plan(setup, tick) if setup else None
+    dup = dup_guard(plan.side, plan.entry, MAGIC) if plan else None
+    if dup:
+        note("zone", f"{plan.side} skipped (duplicate): {dup}")
+        plan = None
     if plan and conflicts(plan.side, MAGIC):
         note("zone", f"{plan.side} skipped: another strategy holds the opposite direction")
         plan = None
@@ -1365,6 +1399,15 @@ def on_new_m5_bar(blocked):
     w.attempted.add(e.idx)
     text = f"M5 {e.kind} {'down' if sell else 'up'} (closed beyond {e.level:.2f})"
     plan = build_confirm_plan(s, tick, extreme, text)
+    if plan and ZN_LEVEL_FILTER:
+        label, gap = level_ahead(plan.side, plan.entry, ZN_LEVEL_ATR * a)
+        if label:
+            note("zone", f"{plan.side} skipped: {label} is only {gap:.1f} pts ahead")
+            plan = None
+    dup = dup_guard(plan.side, plan.entry, MAGIC) if plan else None
+    if dup:
+        note("zone", f"{plan.side} skipped (duplicate): {dup}")
+        plan = None
     if plan and conflicts(plan.side, MAGIC):
         note("zone", f"{plan.side} skipped: another strategy holds the opposite direction")
         plan = None
@@ -1423,6 +1466,40 @@ def tf_trend_dir(tf):
     direction = (1 if change > 0 else -1) if (er >= TR_MIN_ER and move_atr >= TR_MIN_MOVE_ATR) else 0
     word = {1: "UP", -1: "DOWN", 0: "no clear one-way move"}[direction]
     return direction, f"{tf} ER {er:.2f}, move {change:+.1f} ({move_atr:.1f} ATR) {word}"
+
+
+def dup_guard(side, price, own_magic):
+    """Text if ANOTHER strategy already holds the same side (open trade or pending order) within DUP_ATR of price."""
+    if not DUP_GUARD or "M15" not in CTX["data"]:
+        return None
+    tol = DUP_ATR * CTX["data"]["M15"].atr
+    for p in (mt5.positions_get(symbol=SYMBOL) or []):
+        if p.magic in ALL_MAGICS and p.magic != own_magic:
+            if (side == "BUY") == (p.type == mt5.POSITION_TYPE_BUY) and abs(p.price_open - price) <= tol:
+                return f"{STRATEGY_NAME.get(p.magic, '?')} already holds a {side} @ {p.price_open:.2f}"
+    for o in (mt5.orders_get(symbol=SYMBOL) or []):
+        if o.magic in ALL_MAGICS and o.magic != own_magic:
+            o_side = "BUY" if o.type == mt5.ORDER_TYPE_BUY_LIMIT else "SELL" if o.type == mt5.ORDER_TYPE_SELL_LIMIT else None
+            if o_side == side and abs(o.price_open - price) <= tol:
+                return f"{STRATEGY_NAME.get(o.magic, '?')} already has a {side} order @ {o.price_open:.2f}"
+    return None
+
+
+def level_ahead(side, price, reach, now=None):
+    """Nearest opposing barrier between price and price +/- reach: resistance above a BUY, support below a SELL.
+    Returns (label, gap) or (None, None)."""
+    ns_refresh_cache()
+    best = (None, None)
+    for kind, lvl, label in barrier_levels(now or datetime.now(timezone.utc)):
+        if side == "BUY" and kind == "resistance" and price <= lvl <= price + reach:
+            gap = lvl - price
+        elif side == "SELL" and kind == "support" and price - reach <= lvl <= price:
+            gap = price - lvl
+        else:
+            continue
+        if best[1] is None or gap < best[1]:
+            best = (label, gap)
+    return best
 
 
 def tr_m15_agrees(direction):
@@ -1485,6 +1562,9 @@ def tr_on_new_bar():
     word = "UP" if direction > 0 else "DOWN"
     tg_once(("tr_trend", direction), f"🚀 CLEAR ONE-WAY MARKET ({word}): trend rider is active.\n{text}")
     m15 = CTX["data"]["M15"]
+    if not TR_BREAKOUT_ENTRY:
+        note("trend", f"market is trending {word}: waiting for a pullback entry (breakout entries are off)")
+        return
     fresh = [e for e in m15.events if e.direction == direction and e.idx >= len(m15.df) - 1]
     if not fresh:
         note("trend", f"market is trending {word}, waiting for the next M15 BOS/CHoCH {word.lower()}")
@@ -1549,6 +1629,24 @@ def tr_try_enter(direction, trigger):
     min_dist = info.trade_stops_level * info.point
     if dist < min_dist or (tp and abs(tp - price) < min_dist):
         note("trend", "skipped: stop/target closer than the broker minimum")
+        return
+    if TR_MAX_EXT_ATR:
+        close15 = CTX["data"]["M15"].df["close"]
+        ema20 = float(close15.ewm(span=TR_EMA_FAST, adjust=False).mean().iloc[-1])
+        ext = (price - ema20) / atr if side == "BUY" else (ema20 - price) / atr
+        if ext > TR_MAX_EXT_ATR:
+            note("trend", f"{side} skipped: price is {ext:.1f} ATR from the EMA{TR_EMA_FAST} (max {TR_MAX_EXT_ATR}), "
+                          f"too extended, would be chasing")
+            return
+    if TR_LEVEL_FILTER:
+        reach = max(TR_LEVEL_ATR * atr, TR_ROOM_R * dist)
+        label, gap = level_ahead(side, price, reach)
+        if label:
+            note("trend", f"{side} skipped: {label} is only {gap:.1f} pts ahead (need {reach:.1f} of room)")
+            return
+    dup = dup_guard(side, price, TR_MAGIC)
+    if dup:
+        note("trend", f"{side} skipped (duplicate): {dup}")
         return
     ppu = value_per_point(price, info)
     risk_amt = dist * ppu * TR_LOT
@@ -1902,6 +2000,10 @@ def sc_on_new_m5_bar(blocked):
         return
 
     price = tick.ask if side == "BUY" else tick.bid
+    dup = dup_guard(side, price, SC_MAGIC)
+    if dup:
+        note("scalp", f"{side} skipped (duplicate): {dup}")
+        return
     ppu = value_per_point(price, info)
     tp_dist = SC_TP_MONEY / (ppu * SC_LOT)
     sl_dist = SC_SL_MONEY / (ppu * SC_LOT)
@@ -2009,6 +2111,7 @@ NS_INFO = {
     "ZoneSweep": {"magic": ZS_MAGIC, "code": "zs", "key": "zonesweep", "enabled": ZONESWEEP_ENABLED},
     "LiqSweep": {"magic": LS_MAGIC, "code": "ls", "key": "liqsweep", "enabled": LIQSWEEP_ENABLED},
     "Retest": {"magic": RT_MAGIC, "code": "rt", "key": "retest", "enabled": RETEST_ENABLED},
+    "FVG": {"magic": FVG_MAGIC, "code": "fv", "key": "fvg", "enabled": FVG_ENABLED},
 }
 _ns = {n: {"active": False, "prev": {}, "closing": {}, "last_close": 0.0, "used": set()} for n in NS_INFO}
 _ns_cache = {"stamp": None, "broken": [], "eq": [], "swing": []}
@@ -2311,6 +2414,88 @@ def retest_signal(broken, m5, atr_value, used, spread, ema_up, ema_down):
                   f"({abs(close - nearest[1]):.1f} pts away), no retest turn yet")
 
 
+def fvg_signal(m15, m5, atr_value, used, spread, h1_trend):
+    """Fair value gap retrace. A strong candle leaves a 3-candle imbalance (the 1st candle's high is below the 3rd
+    candle's low for a bullish gap, the reverse for a bearish one). Price later returns into the gap; enter when
+    the M5 candle turns back in the gap's direction. Stop beyond the far edge of the gap."""
+    n = len(m15)
+    o, h, l, c = (m15[k].values for k in ("open", "high", "low", "close"))
+    v = m15["tick_volume"].values
+    recent = m5.iloc[-FVG_PULLBACK_BARS:]
+    bar, prev = m5.iloc[-1], m5.iloc[-2]
+    close, tol = float(bar["close"]), FVG_TOL_ATR * atr_value
+    best, notes, fresh = None, [], 0
+    for i in range(n - 3, max(1, n - 2 - FVG_MAX_AGE_BARS) - 1, -1):      # newest gap first
+        for buy in (True, False):
+            if buy:
+                if not (l[i + 1] > h[i - 1] and c[i] > o[i]):
+                    continue
+                bottom, top = float(h[i - 1]), float(l[i + 1])
+            else:
+                if not (h[i + 1] < l[i - 1] and c[i] < o[i]):
+                    continue
+                bottom, top = float(h[i + 1]), float(l[i - 1])
+            side, size = ("BUY" if buy else "SELL"), top - bottom
+            if not (FVG_MIN_ATR * atr_value <= size <= FVG_MAX_ATR * atr_value):
+                continue
+            if abs(c[i] - o[i]) < FVG_IMPULSE_ATR * atr_value:
+                continue
+            base = v[max(0, i - 20):i].mean() if i > 0 else 0
+            if base and v[i] < FVG_REL_VOL * base:
+                continue
+            label = f"{'bullish' if buy else 'bearish'} FVG {bottom:.1f}-{top:.1f}"
+            if (side, round(bottom, 1)) in used:
+                continue
+            after_close = c[i + 2:]
+            if len(after_close) and ((after_close.min() < bottom) if buy else (after_close.max() > top)):
+                continue                                             # closed through the gap: it failed
+            earlier = slice(i + 2, n - 2)
+            if len(l[earlier]) and ((l[earlier].min() <= top) if buy else (h[earlier].max() >= bottom)):
+                continue                                             # price already came back once: not a first retrace
+            if FVG_REQUIRE_H1 and h1_trend != (1 if buy else -1):
+                notes.append(f"{label}: H1 structure does not agree")
+                continue
+            fresh += 1
+            extreme = float(recent["low"].min()) if buy else float(recent["high"].max())
+            if (extreme > top) if buy else (extreme < bottom):
+                notes.append(f"{label}: waiting for price to retrace into it")
+                continue
+            if (extreme < bottom - tol) if buy else (extreme > top + tol):
+                notes.append(f"{label}: price went through the gap, level lost")
+                continue
+            if (close <= bottom) if buy else (close >= top):
+                continue
+            retr = None
+            if FVG_FIB_FILTER:
+                if buy:
+                    start, end = float(l[max(0, i - 10):i + 1].min()), float(h[i:].max())
+                    retr = (end - extreme) / (end - start) if end > start else 0
+                else:
+                    start, end = float(h[max(0, i - 10):i + 1].max()), float(l[i:].min())
+                    retr = (extreme - end) / (start - end) if start > end else 0
+                if not (FVG_FIB_MIN <= retr <= FVG_FIB_MAX):
+                    notes.append(f"{label}: retrace {retr:.0%} of the move is outside "
+                                 f"{FVG_FIB_MIN:.0%}-{FVG_FIB_MAX:.0%}")
+                    continue
+            turned = (close > float(bar["open"]) and close > float(prev["high"])) if buy \
+                else (close < float(bar["open"]) and close < float(prev["low"]))
+            if not turned:
+                notes.append(f"{label}: price is in the gap, waiting for the M5 candle to turn {'up' if buy else 'down'}")
+                continue
+            if best is None:
+                buf = SL_BUFFER_ATR * atr_value + spread
+                stop = (min(extreme, bottom) - buf) if buy else (max(extreme, top) + buf)
+                fib = f", retrace {retr:.0%} of the move" if retr is not None else ""
+                best = {"side": side, "used_key": (side, round(bottom, 1)), "stop": stop, "level_check": True,
+                        "trigger": f"Trigger: retrace into the {label}, M5 candle turned {'up' if buy else 'down'}",
+                        "detail": f"Gap formed {n - 1 - i} M15 bars ago, retrace extreme {extreme:.2f}, close {close:.2f}{fib}"}
+    if best:
+        return best, ""
+    if notes:
+        return None, notes[0]
+    return None, ("no fresh fair value gap to trade right now" if not fresh else f"watching {fresh} fair value gaps")
+
+
 # ---- orders -----------------------------------------------------------------
 def ns_open(name, sig):
     """Open a market trade for the strategy: stop from the signal, TP at NS_TP_R, risk capped."""
@@ -2326,6 +2511,17 @@ def ns_open(name, sig):
     if dist <= 0 or dist < min_dist:
         note(key, f"{side} skipped: the stop is too close or on the wrong side ({dist:.2f} pts)")
         return False
+    dup = dup_guard(side, price, cfg["magic"])
+    if dup:
+        note(key, f"{side} skipped (duplicate): {dup}")
+        return False
+    if sig.get("level_check"):
+        atr = CTX["data"]["M15"].atr
+        reach = max(FVG_LEVEL_ATR * atr, FVG_ROOM_R * dist)
+        label, gap = level_ahead(side, price, reach)
+        if label:
+            note(key, f"{side} skipped: {label} is only {gap:.1f} pts ahead (need {reach:.1f} of room)")
+            return False
     money = risk_money(dist, NS_LOT, price, info)
     if money > NS_MAX_RISK:
         note(key, f"{side} skipped: stop {dist:.1f} pts away would risk {money:.2f} (cap {NS_MAX_RISK:.0f})")
@@ -2365,7 +2561,9 @@ def ns_scan(name, m5, tick, atr_value, blocked, now):
         return
     spread = tick.ask - tick.bid
     used = _ns[name]["used"]
-    if name == "Retest":
+    if name == "FVG":
+        sig, why = fvg_signal(CTX["data"]["M15"].df, m5, atr_value, used, spread, CTX["data"]["H1"].trend)
+    elif name == "Retest":
         close15 = CTX["data"]["M15"].df["close"]
         f = float(close15.ewm(span=20, adjust=False).mean().iloc[-1])
         s = float(close15.ewm(span=50, adjust=False).mean().iloc[-1])
