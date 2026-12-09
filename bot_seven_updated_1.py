@@ -1,6 +1,12 @@
 """
 XAUUSD smart-money style bot for MetaTrader 5  -  BALANCED, MULTI-TIMEFRAME VERSION (v4)
 
+What changed in v5.3
+  * Telegram credentials are plain values in the file (no environment variables).
+  * Startup Telegram check: the log says exactly whether the token / chat id / channel permission is wrong.
+  * Messages go out one at a time in order; long reports are split in parts instead of cut off.
+  * If the full hourly report fails, a short report with the error is sent, so an hour is never silent.
+
 What changed in v5.2
   * Scalper skips a trade when a support (sell) / resistance (buy) sits between entry and the take profit.
 
@@ -40,7 +46,7 @@ What changed in v3 (compared with the "cautious" version)
     gold headlines, what each strategy is waiting for, positions, today's result.
   * Gold headline monitor (Google News RSS) feeds the hourly report.
   * Risk caps are now measured in ACCOUNT currency (GBP etc.) using the broker's own contract value.
-  * Telegram token is read from environment variables, never hard-coded.
+  * Telegram token and chat id are pasted straight into TG_TOKEN / TG_CHAT near the top of this file.
 
 Top-down logic
   1. Structure (BOS / CHoCH) on D1, H4, H1, M15 from confirmed swings (close-based breaks).
@@ -73,7 +79,7 @@ USE A DEMO ACCOUNT FIRST. This approximates Smart Money Concepts (it is not the 
 filter here makes a losing strategy profitable.
 """
 import logging
-import os
+import queue
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -295,12 +301,12 @@ GOLD_NEWS_REFRESH_MIN = 15
 GOLD_NEWS_SKIP = ("10 gram", "per gram", "jewel", "tola", "gold rate", "medal", "olympic", "gold coast",
                   "golden", "goldman")   # filters out jewellery / sport / bank-name noise
 
-# Telegram: set environment variables TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (recommended),
-TELEGRAM_BOT_TOKEN = "8863332393:AAGLAHE6cfn3Z9FzTJG8cwFmi-H5Nu-YF3U"
-TELEGRAM_CHAT_ID = "-1005614762457"
-# or paste NEW values between the quotes (keep the file private).
-TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
+# Telegram: paste your bot token and chat id between the quotes (keep this file private; never post it anywhere).
+#   token   : from @BotFather, looks like "123456789:AAExxxxxxxxxxxxxxxxxxxxxxxx"
+#   chat id : for a channel it looks like "-1001234567890" (keep the minus sign); the bot must be an admin that can post
+TG_TOKEN = "8863332393:AAGLAHE6cfn3Z9FzTJG8cwFmi-H5Nu-YF3U"
+TG_CHAT = "-1005910167454"
+
 
 STRUCT_ALERT_TFS = ("D1", "H4", "H1")
 REPORT_HOURS = range(24)     # hourly Telegram report, every hour of the day, UK time
@@ -350,26 +356,111 @@ def ago(t):
 
 
 # ----------------------------- TELEGRAM -------------------------------------
-def tg(text):
-    """Send a Telegram message in the background. Never raises, never logs the token."""
-    full = (("[DRY RUN] " if DRY_RUN else "") + text)[:4000]
-    log.info("TG> %s", full.replace("\n", " | "))
-    if not (TG_TOKEN and TG_CHAT):
-        return
+def tg_configured():
+    return bool(TG_TOKEN and TG_CHAT) and "PASTE_" not in f"{TG_TOKEN}{TG_CHAT}"
 
-    def _send():
+
+_tg_q = queue.Queue()
+_tg_worker_started = []
+
+
+def _tg_worker():
+    """Sends queued messages one at a time, in order. Never raises, never logs the token."""
+    while True:
+        text = _tg_q.get()
         try:
-            r = requests.post(
-                f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                json={"chat_id": TG_CHAT, "text": full, "disable_web_page_preview": True},
-                timeout=10,
-            )
-            if not r.ok:
-                log.warning("Telegram error %s: %s", r.status_code, r.text[:200])
+            for attempt in range(2):
+                r = requests.post(
+                    f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                    json={"chat_id": TG_CHAT, "text": text, "disable_web_page_preview": True},
+                    timeout=10,
+                )
+                if r.status_code == 429 and attempt == 0:      # rate limited: wait as asked, try once more
+                    try:
+                        wait = float(r.json().get("parameters", {}).get("retry_after", 3))
+                    except Exception:
+                        wait = 3.0
+                    time.sleep(min(wait, 30.0))
+                    continue
+                if not r.ok:
+                    log.warning("Telegram error %s: %s", r.status_code, r.text[:200])
+                break
         except Exception as ex:  # exception text can contain the URL, so log only the type
             log.warning("Telegram send failed: %s", type(ex).__name__)
+        finally:
+            _tg_q.task_done()
 
-    threading.Thread(target=_send, daemon=True).start()
+
+def tg(text):
+    """Queue a Telegram message (sent in the background, in order). Never raises."""
+    full = (("[DRY RUN] " if DRY_RUN else "") + text)[:4000]
+    log.info("TG> %s", full.replace("\n", " | "))
+    if not tg_configured():
+        return
+    if not _tg_worker_started:
+        _tg_worker_started.append(True)
+        threading.Thread(target=_tg_worker, daemon=True).start()
+    _tg_q.put(full)
+
+
+def tg_split(text, limit=3600):
+    """Cut a long text into parts at line breaks, each part at most `limit` characters."""
+    parts, cur = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:                         # a single huge line: hard cut
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        if cur and len(cur) + len(line) + 1 > limit:
+            parts.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+def tg_long(text):
+    """Send a long message as several parts instead of cutting it off at the Telegram limit."""
+    parts = tg_split(text)
+    for i, part in enumerate(parts, 1):
+        tg(part if len(parts) == 1 else f"({i}/{len(parts)})\n{part}")
+
+
+def tg_selftest():
+    """Check the token and chat id once at startup and say plainly in the log what is wrong. Returns True if OK."""
+    if not tg_configured():
+        log.error("TELEGRAM IS NOT CONFIGURED: paste your bot token and chat id into TG_TOKEN and TG_CHAT near the top "
+                  "of the file. No Telegram messages (including the hourly report) will be sent until you do.")
+        return False
+
+    def reason(r):
+        try:
+            return r.json().get("description", r.text[:120])
+        except Exception:
+            return r.text[:120]
+    try:
+        r = requests.get(f"https://api.telegram.org/bot{TG_TOKEN}/getMe", timeout=10)
+        if not r.ok:
+            log.error("TELEGRAM TOKEN REJECTED (HTTP %s: %s). Check TG_TOKEN: copy it again from @BotFather, "
+                      "including the part after the colon.", r.status_code, reason(r))
+            return False
+        name = r.json().get("result", {}).get("username", "?")
+        r2 = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                           json={"chat_id": TG_CHAT, "text": f"✅ Telegram check OK (bot @{name})"}, timeout=10)
+        if not r2.ok:
+            log.error("TELEGRAM CANNOT POST TO THE CHAT (HTTP %s: %s). Check TG_CHAT (channel ids start with -100) and "
+                      "that bot @%s is an ADMIN of the channel with 'Post messages' switched on.",
+                      r2.status_code, reason(r2), name)
+            return False
+        log.info("Telegram OK: bot @%s can post to the chat", name)
+        return True
+    except Exception as ex:
+        log.error("Telegram check failed (%s): is the internet reachable from this computer?", type(ex).__name__)
+        return False
 
 
 def tg_once(key, text):
@@ -2851,17 +2942,56 @@ def why_line(key):
     return f"   ↳ {short(_why.get(key, 'n/a'), 150)}{stamp}"
 
 
+def light_report(err):
+    """Short report used when the full one fails, so an hour is never silent. Every part is optional."""
+    now = datetime.now(LOCAL_TZ)
+    L = [f"📊 HOURLY REPORT (short) · {now:%H:%M %Z} · {now:%a %d %b}",
+         f"⚠️ The full report failed: {type(err).__name__}: {short(err, 160)}",
+         "Trading is not affected. The full error is in the bot log (search for 'Hourly report failed')."]
+    try:
+        tick = mt5.symbol_info_tick(SYMBOL)
+        L.append(f"{SYMBOL} {(tick.bid + tick.ask) / 2:.2f} | spread {tick.ask - tick.bid:.2f}")
+    except Exception:
+        pass
+    try:
+        a = mt5.account_info()
+        L.append(f"Balance {a.balance:,.2f} | Equity {a.equity:,.2f} | Floating {a.profit:+.2f} {a.currency}")
+    except Exception:
+        pass
+    try:
+        pos = all_positions()
+        L.append(f"Open positions: {len(pos)}" + "".join(
+            f"\n• {STRATEGY_NAME.get(p.magic, '?')} {'BUY' if p.type == mt5.POSITION_TYPE_BUY else 'SELL'} "
+            f"{p.volume} @ {p.price_open:.2f} | {p.profit:+.2f}" for p in pos))
+    except Exception:
+        pass
+    try:
+        L.append(f"Result today incl. open trades: {combined_pnl():+.2f}")
+    except Exception:
+        pass
+    return "\n".join(L)
+
+
 def safe_hourly_report():
-    """Never lets a reporting problem stop trading; retries a failed report on the next polls."""
+    """Never lets a reporting problem stop trading. One quiet retry; if it fails again, a short report with the error
+    is sent instead, so the hour is never silent."""
     now = datetime.now(LOCAL_TZ)
     key = (now.date(), now.hour)
+    if key in _report_sent:
+        return                                           # this hour is already done
     try:
         hourly_report()
-    except Exception:
+    except Exception as ex:
         log.exception("Hourly report failed")
         _report_tries[key] = _report_tries.get(key, 0) + 1
-        if _report_tries[key] < 3:
-            _report_sent.discard(key)
+        if _report_tries[key] < 2:
+            _report_sent.discard(key)                    # try once more on the next poll
+        else:
+            _report_sent.add(key)
+            try:
+                tg(light_report(ex))
+            except Exception:
+                log.exception("Short hourly report failed too")
 
 
 def hourly_report():
@@ -3002,7 +3132,9 @@ def hourly_report():
         flag = "  ⚠️ losing - consider switching off" if cnt >= 5 and net < 0 else ""
         rate = f" ({w / cnt:.0%} wins)" if cnt else ""
         L.append(f"• {STRATEGY_NAME[magic]}: {cnt} trades, {w}W/{lo}L{rate}, net {net:+.2f} {cur}{flag}")
-    tg("\n".join(L))
+    text = "\n".join(L)
+    log.info("Hourly report built (%d chars)", len(text))
+    tg_long(text)
 
 
 # ----------------------------- MAIN LOOP ------------------------------------
@@ -3036,8 +3168,7 @@ def main():
     log.info("Connected: account %s, %s, demo=%s, DRY_RUN=%s", acct.login, acct.server, is_demo, DRY_RUN)
     if not DRY_RUN and REQUIRE_DEMO and not is_demo:
         raise SystemExit("Live account detected and REQUIRE_DEMO is True. Refusing to trade.")
-    if not (TG_TOKEN and TG_CHAT):
-        log.warning("Telegram is not configured (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID). Alerts go to the log only.")
+    tg_selftest()
 
     hedging = acct.margin_mode == getattr(mt5, "ACCOUNT_MARGIN_MODE_RETAIL_HEDGING", 2)
     _mg["active"] = MARTINGALE_ENABLED and hedging
