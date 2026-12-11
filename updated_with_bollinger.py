@@ -120,11 +120,11 @@ except Exception:                          # on Windows: pip install tzdata
     LOCAL_TZ = timezone.utc
 
 # ----------------------------- CONFIG ---------------------------------------
-SYMBOL = "XAUUSD"            # check your broker's symbol name (XAUUSD.a, GOLD, ...)
+SYMBOL = "XAUUSD.r"            # check your broker's symbol name (XAUUSD.a, GOLD, ...)
 LOT = 0.01
 MAGIC = 26112501
 DRY_RUN = False              # False = send real orders (demo account). True = only log and alert.
-REQUIRE_DEMO = True          # refuse to send real orders on a live account
+REQUIRE_DEMO = False          # refuse to send real orders on a live account
 KILL_FILE = "STOP.txt"       # create this file to pause new orders
 STRATEGIES_INDEPENDENT = True   # True: no strategy looks at what the others hold (opposite trades may coexist)
 
@@ -364,8 +364,8 @@ GOLD_NEWS_SKIP = ("10 gram", "per gram", "jewel", "tola", "gold rate", "medal", 
 # Telegram: paste your bot token and chat id between the quotes (keep this file private; never post it anywhere).
 #   token   : from @BotFather, looks like "123456789:AAExxxxxxxxxxxxxxxxxxxxxxxx"
 #   chat id : for a channel it looks like "-1001234567890" (keep the minus sign); the bot must be an admin that can post
-TG_TOKEN = "PASTE_BOT_TOKEN_HERE"
-TG_CHAT = "PASTE_CHAT_ID_HERE"
+TG_TOKEN = "9075645669:AAENRv5V9nRV8bI09qGQdntv2mqU80NHL4A"
+TG_CHAT = "-1005614762457"
 
 STRUCT_ALERT_TFS = ("D1", "H4", "H1")
 REPORT_HOURS = range(24)     # hourly Telegram report, every hour of the day, UK time
